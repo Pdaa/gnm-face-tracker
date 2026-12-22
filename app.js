@@ -5,6 +5,7 @@
 //      on the GNM expression / identity coefficients.
 //   4. WebGL2 renders the GNM Head mesh; blendshapes are applied on the GPU.
 import {loadLiteRt, loadAndCompile, Tensor} from './lib/litert.js';
+import {FRONT, mat3vec, matmul3, rodrigues, rotToQuat, quatToVec, splitHeadPose, bendOffset} from './pose.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
@@ -505,20 +506,6 @@ const fit = {
 };
 
 // small linear algebra helpers
-function mat3vec(R, v) { return [R[0] * v[0] + R[1] * v[1] + R[2] * v[2], R[3] * v[0] + R[4] * v[1] + R[5] * v[2], R[6] * v[0] + R[7] * v[1] + R[8] * v[2]]; }
-function matmul3(a, b) {
-  const o = new Array(9);
-  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) o[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
-  return o;
-}
-function rodrigues(w) {
-  const th = Math.hypot(w[0], w[1], w[2]);
-  if (th < 1e-12) return [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  const k = [w[0] / th, w[1] / th, w[2] / th], s = Math.sin(th), c = 1 - Math.cos(th);
-  const K = [0, -k[2], k[1], k[2], 0, -k[0], -k[1], k[0], 0];
-  const K2 = matmul3(K, K);
-  return [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (i % 4 === 0 ? 1 : 0) + s * K[i] + c * K2[i]);
-}
 function solveDense(A, b, n) {
   const M = Float64Array.from(A), x = Float64Array.from(b);
   for (let i = 0; i < n; i++) {
@@ -571,29 +558,11 @@ function eulerDeg(R) {
           roll: (Math.atan2(r[3], r[0]) * 180) / Math.PI};
 }
 
-// Rotation <-> unit quaternion [w, x, y, z]. Smoothing rotations as axis-angle
-// breaks for a face looking at the camera (a ~180 deg rotation): the vector
-// flips sign between frames and averaging it spins the head around.
-function rotToQuat(R) {
-  const t = R[0] + R[4] + R[8];
-  let w, x, y, z;
-  if (t > 0) { const s = Math.sqrt(t + 1) * 2; w = s / 4; x = (R[7] - R[5]) / s; y = (R[2] - R[6]) / s; z = (R[3] - R[1]) / s; }
-  else if (R[0] > R[4] && R[0] > R[8]) { const s = Math.sqrt(1 + R[0] - R[4] - R[8]) * 2; w = (R[7] - R[5]) / s; x = s / 4; y = (R[1] + R[3]) / s; z = (R[2] + R[6]) / s; }
-  else if (R[4] > R[8]) { const s = Math.sqrt(1 + R[4] - R[0] - R[8]) * 2; w = (R[2] - R[6]) / s; x = (R[1] + R[3]) / s; y = s / 4; z = (R[5] + R[7]) / s; }
-  else { const s = Math.sqrt(1 + R[8] - R[0] - R[4]) * 2; w = (R[3] - R[1]) / s; x = (R[2] + R[6]) / s; y = (R[5] + R[7]) / s; z = s / 4; }
-  return [w, x, y, z];
-}
 function quatToRot([w, x, y, z]) {
   const n = Math.hypot(w, x, y, z) || 1; w /= n; x /= n; y /= n; z /= n;
   return [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
           2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
           2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)];
-}
-function quatToVec([w, x, y, z]) {   // stable axis-angle (for sending)
-  const s = Math.hypot(x, y, z);
-  if (s < 1e-12) return [0, 0, 0];
-  const a = 2 * Math.atan2(s, w);
-  return [x / s * a, y / s * a, z / s * a];
 }
 class RotSmoother {
   constructor(minCutoff, beta) { this.f = new OneEuro(minCutoff, beta); this.prev = null; }
@@ -844,6 +813,7 @@ const manip = {
   values: {},                                       // slider id -> value
   mode: {identity: 'learned', expression: 'track', pose: 'track'},
   gain: 1,                                          // exaggerate the tracked expression
+  follow: null,                                     // {head} bend from the tracked head turn (axis-angle)
   frozen: null,                                     // {e, R, t} snapshot of the tracked face
   get(id) { return this.values[id] || 0; },
   // Expression added by the sliders: GNM coefficients (for the head) and
@@ -884,17 +854,21 @@ const manip = {
     for (const g of PANEL.pose) for (const it of g.items) r[it.joint][it.axis] += (this.get(it.id) * Math.PI) / 180;
     return r;
   },
-  jointMats() {
-    const a = this.identity(), JP = H.meta.joint_positions, JB = H.meta.joint_id_basis, par = H.meta.joint_parents;
-    const P = JP.map((p, j) => { const q = p.slice(); for (let k = 0; k < a.length; k++) if (a[k]) for (let c = 0; c < 3; c++) q[c] += a[k] * JB[k][j][c]; return q; });
-    const rot = this.jointRot(), G = [], out = new Float32Array(64);
+  jointPos() {   // joint positions for the current head shape
+    const a = this.identity(), JP = H.meta.joint_positions, JB = H.meta.joint_id_basis;
+    return JP.map((p, j) => { const q = p.slice(); for (let k = 0; k < a.length; k++) if (a[k]) for (let c = 0; c < 3; c++) q[c] += a[k] * JB[k][j][c]; return q; });
+  },
+  jointMats(follow = this.follow) {
+    const P = this.jointPos(), par = H.meta.joint_parents, G = [], out = new Float32Array(64);
+    const rot = this.jointRot().map(rodrigues);
+    if (follow) rot[1] = matmul3(rodrigues(follow.head), rot[1]);
     for (let j = 0; j < 4; j++) {
-      const Rj = rodrigues(rot[j]), pj = P[j], Rp = mat3vec(Rj, pj);
+      const Rj = rot[j], pj = P[j], Rp = mat3vec(Rj, pj);
       const L = [Rj[0], Rj[1], Rj[2], pj[0] - Rp[0], Rj[3], Rj[4], Rj[5], pj[1] - Rp[1], Rj[6], Rj[7], Rj[8], pj[2] - Rp[2], 0, 0, 0, 1];
       G[j] = par[j] < 0 ? L : mat4mul(G[par[j]], L);
       for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) out[j * 16 + c * 4 + r] = G[j][r * 4 + c];   // column-major
     }
-    this.headRot = matmul3(rodrigues(rot[0]), rodrigues(rot[1]));   // neck * head, for sending
+    this.headRot = matmul3(rot[0], rot[1]);   // neck * head, for sending
     return out;
   },
   // Blendshapes to send: tracked (mapper) + slider offsets, or sliders only
@@ -1024,7 +998,7 @@ function currentVertices() {
     const o = k * n;
     for (let i = 0; i < n; i++) p[i] += c * exprQ[o + i];
   }
-  const J = manip.jointMats(), out = new Float64Array(n);
+  const J = manip.jointMats(null), out = new Float64Array(n);
   for (let v = 0; v < V; v++) {
     const x = p[3 * v], y = p[3 * v + 1], z = p[3 * v + 2];
     let ox = 0, oy = 0, oz = 0;
@@ -1407,7 +1381,7 @@ function applyToggles() {
   const m = $('tMirror').checked;
   frameCanvas.classList.toggle('mirror', m); lmCanvas.classList.toggle('mirror', m);
 }
-for (const id of ['tPanel', 'tMirror', 'tSide']) $(id).addEventListener('change', applyToggles);
+for (const id of ['tPanel', 'tMirror', 'tSide', 'tNeck']) $(id).addEventListener('change', applyToggles);
 $('btnCalib').onclick = () => fit.recalibrate();
 $('btnShot').onclick = saveImage;
 
@@ -1516,7 +1490,6 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   const sr = stage.getBoundingClientRect(), vr = $('videoPane').getBoundingClientRect(), pr = $('panelPane').getBoundingClientRect();
   const toView = (r) => ({x: Math.round((r.left - sr.left) * dpr), y: Math.round((r.top - sr.top) * dpr), w: Math.round(r.width * dpr), h: Math.round(r.height * dpr)});
   const hud = [];
-  const FRONT = [1, 0, 0, 0, -1, 0, 0, 0, -1];   // face looking at the camera
   let R = null, t = null, trackedE = null, live = ok || holding;
   if (ok) {
     const e = smoothExpr.filter(fit.beta, dt);
@@ -1538,7 +1511,15 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   if (!$('tExpr').checked) trackedE = null;
   if (manip.frozen) { trackedE = manip.frozen.e; R = manip.frozen.R; t = manip.frozen.t; live = true; hud.push('frozen'); }
   // --- manipulation: tracked (+ sliders | sliders only)
-  const Rg = manip.mode.pose === 'override' || !R ? FRONT : R;
+  let Rg = manip.mode.pose === 'override' || !R ? FRONT : R, tg = t;
+  manip.follow = null;
+  if ($('tNeck').checked && Rg !== FRONT) {
+    // Bend the neck by the tracked turn and keep the bust facing the camera
+    const s = splitHeadPose(Rg);
+    manip.follow = s; Rg = s.body;
+    const o = mat3vec(Rg, bendOffset(s.head, manip.jointPos()[1]));
+    tg = [t[0] - o[0], t[1] - o[1], t[2] - o[2]];   // so the mesh still sits on the face
+  }
   const finalE = manip.expression(trackedE);
   lastFinalE = finalE;
   renderer.setExpression(finalE);
@@ -1569,7 +1550,7 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   } else if (sender.enabled && (state.stream || video.src)) sender.send({t: Date.now() / 1000, found: false});
   // --- render
   const cam = {f: fit.K.f, cx: fit.K.cx, cy: fit.K.cy, W: state.w, H: state.h};
-  if (live && t && $('tMesh').checked) renderer.draw(toView(vr), cam, Rg, t, mirror, [0.62, 0.82, 1.0], 0.62);
+  if (live && t && $('tMesh').checked) renderer.draw(toView(vr), cam, Rg, tg, mirror, [0.62, 0.82, 1.0], 0.62);
   if ($('tPanel').checked) {
     // orbit view: user rotation (camera space) on top of the face's pose
     const v = orbit.tick();
