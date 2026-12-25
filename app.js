@@ -1281,7 +1281,7 @@ async function exportSTL() {
   const blob = new Blob([writeSTL(mesh)], {type: 'model/stl'});
   const a = document.createElement('a');
   a.download = `gnm-head-${opts.heightMM}mm-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.stl`;
-  a.href = URL.createObjectURL(blob); a.click();
+  a.href = URL.createObjectURL(blob); a.click(); window.countDownload?.();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   const {info} = mesh;
   $('stlStatus').textContent = `Saved ${(mesh.tris.length / 3).toLocaleString()} triangles, ${(blob.size / 1e6).toFixed(1)} MB, ` +
@@ -1625,7 +1625,7 @@ function saveImage() {
   g.restore();
   g.drawImage(gl, 0, 0);
   const a = document.createElement('a');
-  a.download = `gnm-face-${Date.now()}.png`; a.href = out.toDataURL('image/png'); a.click();
+  a.download = `gnm-face-${Date.now()}.png`; a.href = out.toDataURL('image/png'); a.click(); window.countDownload?.();
 }
 
 // --------------------------------------------------------------------------
