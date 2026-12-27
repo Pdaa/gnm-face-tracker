@@ -29,6 +29,7 @@ const files = {
   o2p: ['models/openxr_to_pca.bin', 104e3],
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
+  col: ['models/head_col.bin', 18e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -350,7 +351,7 @@ function setupHead(buf) {
   let xr = [Infinity, -Infinity];
   for (let l = 0; l < L; l++) { xr[0] = Math.min(xr[0], lmT[l * 3]); xr[1] = Math.max(xr[1], lmT[l * 3]); }
   H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
-       skin: new Uint8Array(buf.skin), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
+       skin: new Uint8Array(buf.skin), col: new Uint8Array(buf.col), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
        tris: new Uint16Array(buf.tris), conn: meta.connectivity};
@@ -632,13 +633,15 @@ const VS = `#version 300 es
 precision highp float; precision highp int;
 in vec3 aBase;
 in vec4 aSkin;                   // skinning weights: neck, head, left eye, right eye
+in float aCol;                   // material: 0 skin, 1 eye white, 2 iris, 3 pupil, 4 teeth, 5 gums, 6 tongue, 7 inside of the mouth
 uniform mat4 uJ[4];              // joint transforms (model space)
 uniform highp sampler2D uBasis;  // RGBA8_SNORM, texel (k*V + v)
 uniform highp sampler2D uCoef;   // R32F, coef[k] (already * scale * 127)
 uniform int uNumExpr, uV;
 uniform mat3 uR; uniform vec3 uT; uniform mat4 uProj;
-out vec3 vPos;
+out vec3 vPos; flat out float vCol;
 void main() {
+  vCol = aCol;
   vec3 p = aBase;
   int v = gl_VertexID;
   for (int k = 0; k < uNumExpr; k++) {
@@ -655,7 +658,7 @@ void main() {
 }`;
 const FS = `#version 300 es
 precision highp float;
-in vec3 vPos;
+in vec3 vPos; flat in float vCol;
 uniform vec3 uColor; uniform float uAlpha;
 out vec4 o;
 void main() {
@@ -667,7 +670,10 @@ void main() {
   float d = max(dot(n, L), 0.0), d2 = max(dot(n, L2), 0.0);
   float rim = pow(1.0 - max(dot(n, toCam), 0.0), 2.5);
   float spec = pow(max(dot(reflect(-L, n), toCam), 0.0), 24.0);
-  vec3 c = uColor * (0.20 + 0.72 * d + 0.22 * d2) + 0.10 * spec + 0.28 * rim * vec3(0.88, 0.95, 1.0);
+  vec3 base = vCol > 6.5 ? vec3(0.42, 0.16, 0.18) : vCol > 5.5 ? vec3(0.86, 0.45, 0.47) : vCol > 4.5 ? vec3(0.90, 0.56, 0.58)
+    : vCol > 3.5 ? vec3(0.97, 0.95, 0.88) : vCol > 2.5 ? vec3(0.04, 0.05, 0.07) : vCol > 1.5 ? vec3(0.22, 0.33, 0.48)
+    : vCol > 0.5 ? vec3(0.93, 0.95, 0.98) : uColor;
+  vec3 c = base * (0.20 + 0.72 * d + 0.22 * d2) + 0.10 * spec + 0.28 * rim * vec3(0.88, 0.95, 1.0);
   o = vec4(c * uAlpha, uAlpha);
 }`;
 
@@ -680,7 +686,7 @@ const renderer = {
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
     const pr = gl.createProgram();
     gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
-    gl.bindAttribLocation(pr, 0, 'aBase'); gl.bindAttribLocation(pr, 1, 'aSkin'); gl.linkProgram(pr);
+    gl.bindAttribLocation(pr, 0, 'aBase'); gl.bindAttribLocation(pr, 1, 'aSkin'); gl.bindAttribLocation(pr, 2, 'aCol'); gl.linkProgram(pr);
     if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
     this.pr = pr;
     this.u = {};
@@ -709,6 +715,9 @@ const renderer = {
     this.skinBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.skinBuf);
     gl.bufferData(gl.ARRAY_BUFFER, H.skin, gl.STATIC_DRAW);
     gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    this.colBuf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, this.colBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, H.col, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.UNSIGNED_BYTE, false, 0, 0);
     this.joints = new Float32Array(64);
     for (let j = 0; j < 4; j++) this.joints[j * 16] = this.joints[j * 16 + 5] = this.joints[j * 16 + 10] = this.joints[j * 16 + 15] = 1;
     this.ibo = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.ibo);
