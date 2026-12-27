@@ -519,11 +519,12 @@ const fit = {
       }
       for (let a = 0; a < NTG; a++) {
         for (let b = 0; b < a; b++) A[a * NTG + b] = A[b * NTG + a];
-        A[a * NTG + a] += TONGUE_REG + DAMP; g[a] -= TONGUE_REG * this.tongue[a];
+        const reg = TONGUE_REG * (1 + a);   // finer tongue components get a stronger prior
+        A[a * NTG + a] += reg + DAMP; g[a] -= reg * this.tongue[a];
       }
       const d = solveDense(A, g, NTG);
       if (!d) return;
-      for (let k = 0; k < NTG; k++) this.tongue[k] = Math.max(-4, Math.min(4, this.tongue[k] + Math.max(-1.5, Math.min(1.5, d[k]))));
+      for (let k = 0; k < NTG; k++) this.tongue[k] = Math.max(-3, Math.min(3, this.tongue[k] + Math.max(-1.5, Math.min(1.5, d[k]))));
     }
   },
   step(obs, doExpr, sig) {
