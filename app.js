@@ -13,6 +13,7 @@ const NO_FACE_SIGMA = 0.05;       // median normalised sigma above this = no fac
 const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
 const EXPR_REG = 3e-5, ID_REG = 3e-5;
+const TONGUE_REG = Number(params.get('treg')) || 3e-4;   // the tongue is often hidden: keep it calmer than the face
 const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
 const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
@@ -30,6 +31,7 @@ const files = {
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
   col: ['models/head_col.bin', 18e3],
+  tongue: ['models/head_tongue.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -327,6 +329,7 @@ const tracker = {
 let H = null;       // head data
 function setupHead(buf) {
   const meta = JSON.parse(new TextDecoder().decode(buf.meta));
+  if (buf.tongue) Object.assign(meta, JSON.parse(new TextDecoder().decode(buf.tongue)));
   const V = meta.num_vertices, NE = meta.num_expr_fit, NI = meta.num_id_fit;   // fitted components
   const NEr = meta.num_expr, NIr = meta.num_id;                                  // rendered components
   const idx = meta.landmark_indices, L = idx.length, P = NE + NI;
@@ -350,7 +353,16 @@ function setupHead(buf) {
   for (let l = 0; l < L; l++) for (let c = 0; c < 3; c++) cm[c] += lmT[l * 3 + c] / L;
   let xr = [Infinity, -Infinity];
   for (let l = 0; l < L; l++) { xr[0] = Math.min(xr[0], lmT[l * 3]); xr[1] = Math.max(xr[1], lmT[l * 3]); }
-  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm,
+  // Tongue: GNM's last 32 expression components (tongue_mean + 31) are fitted
+  // separately, to the landmarks that lie on the tongue (66 of the 729).
+  const TG0 = NE, NTG = Math.max(0, Math.min(32, NEr - NE));
+  const tgL = idx.map((v, l) => (meta.tongue_landmarks ? meta.tongue_landmarks.includes(l) : false) ? l : -1).filter((l) => l >= 0);
+  const Bt = new Float64Array(NTG * tgL.length * 3);
+  for (let k = 0; k < NTG; k++) {
+    const off = (TG0 + k) * V * 3, sc = seR[TG0 + k];
+    tgL.forEach((l, j) => { const v = idx[l] * 3, o = (k * tgL.length + j) * 3; Bt[o] = exprQ[off + v] * sc; Bt[o + 1] = exprQ[off + v + 1] * sc; Bt[o + 2] = exprQ[off + v + 2] * sc; });
+  }
+  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt,
        skin: new Uint8Array(buf.skin), col: new Uint8Array(buf.col), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
@@ -358,10 +370,10 @@ function setupHead(buf) {
 }
 
 const fit = {
-  R: null, t: null, beta: null, alpha: null, calib: 0, K: null,
-  reset() { this.R = null; this.t = null; },
+  R: null, t: null, beta: null, alpha: null, tongue: null, calib: 0, K: null,
+  reset() { this.R = null; this.t = null; if (this.tongue) this.tongue.fill(0); },
   init() {
-    this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI);
+    this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI); this.tongue = new Float64Array(H.NTG);
     this.X = new Float64Array(H.L * 3); this.calib = 0;
   },
   recalibrate() { this.alpha.fill(0); this.calib = 0; manip.updateIdentity(); },
@@ -475,7 +487,46 @@ const fit = {
       else this.alpha[p - NE] = Math.max(-4, Math.min(4, this.alpha[p - NE] + dv));
     }
   },
-  step(obs, doExpr) {
+  // all fitted expression coefficients: the first NE, then the tongue
+  full() { const e = new Float64Array(H.NE + H.NTG); e.set(this.beta); e.set(this.tongue, H.NE); return e; },
+  // Tongue components, Gauss-Newton on the tongue landmarks (perspective),
+  // weighted by the model's confidence (inverse variance, as GNM's fitter does)
+  solveTongue(obs, sig, faceScale) {
+    const {NTG, tgL, Bt} = H, n = tgL.length;
+    if (!NTG || !n) return;
+    const {f, cx, cy} = this.K, R = this.R, t = this.t, X = this.points();
+    const sorted = Array.from(sig).sort((a, b) => a - b), sref = sorted[sorted.length >> 1] || 1e-3;
+    for (let it = 0; it < 2; it++) {
+      const A = new Float64Array(NTG * NTG), g = new Float64Array(NTG);
+      for (let j = 0; j < n; j++) {
+        const l = tgL[j];
+        let p0 = X[3 * l], p1 = X[3 * l + 1], p2 = X[3 * l + 2];
+        for (let k = 0; k < NTG; k++) { const c = this.tongue[k]; if (c) { const o = (k * n + j) * 3; p0 += c * Bt[o]; p1 += c * Bt[o + 1]; p2 += c * Bt[o + 2]; } }
+        const xc = R[0] * p0 + R[1] * p1 + R[2] * p2 + t[0], yc = R[3] * p0 + R[4] * p1 + R[5] * p2 + t[1];
+        const z = Math.max(R[6] * p0 + R[7] * p1 + R[8] * p2 + t[2], 1e-6);
+        const ru = (obs[2 * l] - (f * xc / z + cx)) / faceScale, rv = (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
+        const w = Math.max(0.05, Math.min(2, (sref / Math.max(sig[l], 1e-6)) ** 2));
+        const ju = new Float64Array(NTG), jv = new Float64Array(NTG);
+        for (let k = 0; k < NTG; k++) {
+          const o = (k * n + j) * 3, b0 = Bt[o], b1 = Bt[o + 1], b2 = Bt[o + 2];
+          const dx = R[0] * b0 + R[1] * b1 + R[2] * b2, dy = R[3] * b0 + R[4] * b1 + R[5] * b2, dz = R[6] * b0 + R[7] * b1 + R[8] * b2;
+          ju[k] = (f / z * dx - f * xc / (z * z) * dz) / faceScale; jv[k] = (f / z * dy - f * yc / (z * z) * dz) / faceScale;
+        }
+        for (let a = 0; a < NTG; a++) {
+          g[a] += w * (ju[a] * ru + jv[a] * rv);
+          for (let b = a; b < NTG; b++) A[a * NTG + b] += w * (ju[a] * ju[b] + jv[a] * jv[b]);
+        }
+      }
+      for (let a = 0; a < NTG; a++) {
+        for (let b = 0; b < a; b++) A[a * NTG + b] = A[b * NTG + a];
+        A[a * NTG + a] += TONGUE_REG + DAMP; g[a] -= TONGUE_REG * this.tongue[a];
+      }
+      const d = solveDense(A, g, NTG);
+      if (!d) return;
+      for (let k = 0; k < NTG; k++) this.tongue[k] = Math.max(-4, Math.min(4, this.tongue[k] + Math.max(-1.5, Math.min(1.5, d[k]))));
+    }
+  },
+  step(obs, doExpr, sig) {
     const [x0, y0, x1, y1] = bbox(obs);
     const faceScale = Math.max(Math.hypot(x1 - x0, y1 - y0), 1);
     let iters = 3;
@@ -484,6 +535,7 @@ const fit = {
     if (doExpr) {
       const calibrating = this.calib < CALIB_FRAMES;
       this.solveShape(obs, faceScale, calibrating);
+      if (sig) this.solveTongue(obs, sig, faceScale);
       if (calibrating) {
         this.calib++;
         if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) manip.updateIdentity();
@@ -1493,7 +1545,7 @@ async function loop() {
       lmMs = performance.now() - t0;
       if (pred) {
         const t1 = performance.now();
-        ok = fit.step(pred.pts, $('tExpr').checked);
+        ok = fit.step(pred.pts, $('tExpr').checked, pred.sig);
         fitMs = performance.now() - t1;
         if (!ok) tracker.roi = null;
       }
@@ -1528,7 +1580,7 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   const FRONT = [1, 0, 0, 0, -1, 0, 0, 0, -1];   // face looking at the camera
   let R = null, t = null, trackedE = null, live = ok || holding;
   if (ok) {
-    const e = smoothExpr.filter(fit.beta, dt);
+    const e = smoothExpr.filter(fit.full(), dt);
     R = smoothRot.filter(fit.R, dt); t = Array.from(smoothPos.filter(fit.t, dt));
     view.R = R; view.t = t; view.e = Float64Array.from(e); view.pts = lastPred.pts; view.time = performance.now();
     trackedE = e;
