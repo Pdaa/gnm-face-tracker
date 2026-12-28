@@ -1,5 +1,5 @@
 {
-  "version": "1.20.0",
+  "version": "1.21.0",
   "date": "2026-12-28",
-  "notes": "Smoothing off by default (no lag behind fast expressions); a Smoothing switch in the panel, ?smooth=1 or OSC /face/tracking/smoothing turns it on"
+  "notes": "Fitting follows Google's GNM fitter more closely: landmarks on the neck and eyeballs (which follow GNM's neck and eye joints, not the head) are left out, the exact perspective gradient is used, and the head shape is refined from keyframes spread over time (not only the first frames). On Google's own landmarks the head-landmark error drops from 4.0 to 2.6 (Google's offline fitter: 1.5)"
 }

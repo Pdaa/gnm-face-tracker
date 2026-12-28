@@ -17,7 +17,13 @@ const ROI = 448;
 const NO_FACE_SIGMA = 0.05;       // median normalised sigma above this = no face
 const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
-const EXPR_REG = 3e-5, ID_REG = 3e-5;
+// Head shape (identity) as in Google's GNM video fitter: one shape fitted to many
+// keyframes spread over time, each with its own expression and pose, instead of
+// following the first frames one by one (which bakes their expressions in).
+const ID_KEYS = Number(params.get('idkeys')) || 24, ID_KEY_EVERY = 3, ID_KEY_EVERY_LATER = 30;
+let ID_JOINT = params.get('idjoint') !== '0';
+let EXPR_REG = Number(params.get('ereg')) || 3e-5, ID_REG = Number(params.get('ireg')) || 3e-5, COEF_MAX = Number(params.get('cmax')) || 4;
+let EXACT_GRAD = params.get('exact') !== '0';   // exact perspective gradient in the shape solve
 // tracking settings: from the URL, and changeable live over OSC (/face/tracking/…)
 let TONGUE_REG = Number(params.get('treg')) || 3e-5;   // the tongue is often hidden: keep it calmer than the face
 let COLLIDE_W = Number(params.get('cw')) || 10;       // weight of mouth collisions vs a landmark
@@ -440,6 +446,25 @@ function setupHead(buf) {
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
        tris: new Uint16Array(buf.tris), conn: meta.connectivity};
+  // Landmarks on the neck follow GNM's neck joint, not the head (Google's fitter poses
+  // neck and head separately). Our head is one rigid transform, so those landmarks
+  // would pull the head pose, expression and shape the wrong way: leave them out.
+  H.lmMask = new Float64Array(L).fill(1);
+  if (params.get('neck') !== '1') {
+    const sk = H.skin, Pf = P, PP = Pf * Pf, Mf = H.M, n3 = L * 3, out = [];
+    // (also the eyeball landmarks: they follow the eye joints, i.e. the gaze, which we don't fit)
+    for (let l = 0; l < L; l++) if (sk[4 * idx[l]] > 2 || (params.get('eyelm') !== '1' && (sk[4 * idx[l] + 2] > 2 || sk[4 * idx[l] + 3] > 2))) { H.lmMask[l] = 0; out.push(l); }
+    const pairs = [[0, 0], [1, 1], [2, 2], [0, 1], [0, 2], [1, 2]];
+    const col = new Float64Array(Pf * 3);
+    for (const l of out) {            // remove their share from the precomputed normal matrix
+      for (let p = 0; p < Pf; p++) for (let c = 0; c < 3; c++) col[3 * p + c] = B[p * n3 + 3 * l + c];
+      pairs.forEach(([i, j], k) => {
+        const blk = Mf.subarray(k * PP, (k + 1) * PP);
+        for (let p = 0; p < Pf; p++) { const bp = col[3 * p + i], row = p * Pf; if (bp) for (let q = 0; q < Pf; q++) blk[row + q] -= bp * col[3 * q + j]; }
+      });
+    }
+    H.neckLandmarks = out.length;
+  }
 }
 
 const fit = {
@@ -451,7 +476,61 @@ const fit = {
     this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI); this.tongue = new Float64Array(H.NTG);
     this.X = new Float64Array(H.L * 3); this.calib = 0;
   },
-  recalibrate() { this.alpha.fill(0); this.calib = 0; manip.updateIdentity(); },
+  recalibrate() { this.alpha.fill(0); this.calib = 0; this.keys = []; this.nFrames = 0; manip.updateIdentity(); },
+  keys: [], nFrames: 0, keyTurn: 0,
+  addKey(obs, faceScale) {   // keep keyframes spread over the whole session (reservoir)
+    const k = {obs: Float64Array.from(obs), fs: faceScale, beta: Float64Array.from(this.beta), R: this.R.slice(), t: this.t.slice()};
+    if (this.keys.length < ID_KEYS) this.keys.push(k);
+    else this.keys[Math.floor(Math.random() * ID_KEYS)] = k;
+  },
+  // Identity from all keyframes together (expressions and poses of the keyframes refitted first).
+  refineIdentity(iters, keysPerIter = Infinity) {
+    const keys = this.keys;
+    if (keys.length < 3) return;
+    const {L, NE, NI, B, M} = H, Pf = NE + NI, PP = Pf * Pf, n = L * 3;
+    const save = {beta: this.beta, R: this.R, t: this.t};
+    for (let it = 0; it < iters; it++) {
+      const m = Math.min(keys.length, keysPerIter);
+      for (let j = 0; j < m; j++) {      // 1) each keyframe's expression and pose with the current shape
+        const k = keys[(this.keyTurn++) % keys.length];
+        this.beta = k.beta; this.R = k.R; this.t = k.t;
+        if (this.solvePose(k.obs, this.points(), 2, k.fs)) { this.solveShape(k.obs, k.fs, false); k.R = this.R; k.t = this.t; }
+      }
+      const A = new Float64Array(NI * NI), g = new Float64Array(NI);   // 2) the shape from all keyframes
+      for (const k of keys) {
+        this.beta = k.beta; this.R = k.R; this.t = k.t;
+        const {f, cx, cy} = this.K, R = this.R, t = this.t, X = this.points(), wv = new Float64Array(n);
+        let zs = 0;
+        for (let l = 0; l < L; l++) {
+          const X0 = X[3 * l], X1 = X[3 * l + 1], X2 = X[3 * l + 2];
+          const xc = R[0] * X0 + R[1] * X1 + R[2] * X2 + t[0], yc = R[3] * X0 + R[4] * X1 + R[5] * X2 + t[1];
+          const z = Math.max(R[6] * X0 + R[7] * X1 + R[8] * X2 + t[2], 1e-6);
+          zs += z;
+          const mk = H.lmMask[l], ru = mk * (k.obs[2 * l] - (f * xc / z + cx)) / k.fs, rv = mk * (k.obs[2 * l + 1] - (f * yc / z + cy)) / k.fs;
+          wv[3 * l] = R[0] * ru + R[3] * rv; wv[3 * l + 1] = R[1] * ru + R[4] * rv; wv[3 * l + 2] = R[2] * ru + R[5] * rv;
+        }
+        const sc = f / (zs / L) / k.fs, s2 = sc * sc;
+        for (let q = 0; q < NI; q++) { let acc = 0; const o = (NE + q) * n; for (let i = 0; i < n; i++) acc += B[o + i] * wv[i]; g[q] += sc * acc; }
+        const r0 = R[6], r1 = R[7], r2 = R[8];
+        const c00 = s2 * (1 - r0 * r0), c11 = s2 * (1 - r1 * r1), c22 = s2 * (1 - r2 * r2), c01 = -s2 * r0 * r1, c02 = -s2 * r0 * r2, c12 = -s2 * r1 * r2;
+        for (let a = 0; a < NI; a++) {
+          const rp = (NE + a) * Pf;
+          for (let b = a; b < NI; b++) {
+            const pq = rp + NE + b, qp = (NE + b) * Pf + NE + a;
+            A[a * NI + b] += c00 * M[pq] + c11 * M[PP + pq] + c22 * M[2 * PP + pq]
+              + c01 * (M[3 * PP + pq] + M[3 * PP + qp]) + c02 * (M[4 * PP + pq] + M[4 * PP + qp]) + c12 * (M[5 * PP + pq] + M[5 * PP + qp]);
+          }
+        }
+      }
+      for (let a = 0; a < NI; a++) {
+        for (let b = 0; b < a; b++) A[a * NI + b] = A[b * NI + a];
+        A[a * NI + a] += ID_REG * keys.length; g[a] -= ID_REG * keys.length * this.alpha[a];
+      }
+      const d = cg(A, g, NI, 80);
+      for (let a = 0; a < NI; a++) this.alpha[a] = Math.max(-4, Math.min(4, this.alpha[a] + Math.max(-1, Math.min(1, d[a]))));
+    }
+    this.beta = save.beta; this.R = save.R; this.t = save.t;
+  },
   setCamera(w, h) { const f = Math.max(w, h); this.K = {f, cx: w / 2, cy: h / 2}; },
   points() {   // current shape at the landmark vertices
     const {L, NE, NI, B, lmT} = H, X = this.X, P = NE + NI;
@@ -483,6 +562,7 @@ const fit = {
       const A = new Float64Array(36), g = new Float64Array(6);
       const R = this.R, t = this.t;
       for (let l = 0; l < 729; l++) {
+        if (!H.lmMask[l]) continue;
         const X0 = X[3 * l], X1 = X[3 * l + 1], X2 = X[3 * l + 2];
         const qx = R[0] * X0 + R[1] * X1 + R[2] * X2;
         const qy = R[3] * X0 + R[4] * X1 + R[5] * X2;
@@ -523,17 +603,23 @@ const fit = {
       const yc = R[3] * X0 + R[4] * X1 + R[5] * X2 + t[1];
       const z = Math.max(R[6] * X0 + R[7] * X1 + R[8] * X2 + t[2], 1e-6);
       zs += z;
-      const ru = (obs[2 * l] - (f * xc / z + cx)) / faceScale;
-      const rv = (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
-      wv[3 * l] = R[0] * ru + R[3] * rv; wv[3 * l + 1] = R[1] * ru + R[4] * rv; wv[3 * l + 2] = R[2] * ru + R[5] * rv;
+      const mk = H.lmMask[l];
+      const ru = mk * (obs[2 * l] - (f * xc / z + cx)) / faceScale;
+      const rv = mk * (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
+      if (EXACT_GRAD) {   // exact perspective gradient (each point at its own depth), as Google's fitter
+        const k = f / (z * faceScale), ux = xc / z, uy = yc / z;
+        wv[3 * l] = k * (ru * (R[0] - ux * R[6]) + rv * (R[3] - uy * R[6]));
+        wv[3 * l + 1] = k * (ru * (R[1] - ux * R[7]) + rv * (R[4] - uy * R[7]));
+        wv[3 * l + 2] = k * (ru * (R[2] - ux * R[8]) + rv * (R[5] - uy * R[8]));
+      } else { wv[3 * l] = R[0] * ru + R[3] * rv; wv[3 * l + 1] = R[1] * ru + R[4] * rv; wv[3 * l + 2] = R[2] * ru + R[5] * rv; }
     }
-    const s = f / (zs / L) / faceScale;   // weak-perspective scale, face units
+    const s = f / (zs / L) / faceScale;   // weak-perspective scale, face units (for the step size)
     const g = new Float64Array(P);
-    const n = L * 3;
+    const n = L * 3, gs = EXACT_GRAD ? 1 : s;
     for (let p = 0; p < P; p++) {
       let acc = 0; const o = p * n;
       for (let i = 0; i < n; i++) acc += B[o + i] * wv[i];
-      g[p] = s * acc;
+      g[p] = gs * acc;
     }
     // H = s^2 * sum_l B_l^T (I - r r^T) B_l, from precomputed M_ij blocks
     const r0 = R[6], r1 = R[7], r2 = R[8], s2 = s * s, PP = Pfull * Pfull;
@@ -558,8 +644,8 @@ const fit = {
     const d = cg(A, g, P, 60);
     for (let p = 0; p < P; p++) {
       const dv = Math.max(-1.5, Math.min(1.5, d[p]));
-      if (p < NE) this.beta[p] = Math.max(-4, Math.min(4, this.beta[p] + dv));
-      else this.alpha[p - NE] = Math.max(-4, Math.min(4, this.alpha[p - NE] + dv));
+      if (p < NE) this.beta[p] = Math.max(-COEF_MAX, Math.min(COEF_MAX, this.beta[p] + dv));
+      else this.alpha[p - NE] = Math.max(-COEF_MAX, Math.min(COEF_MAX, this.alpha[p - NE] + dv));
     }
   },
   // current shape at the mouth-collision vertices (lip/cheek points + hull vertices)
@@ -778,10 +864,20 @@ const fit = {
     if (!this.solvePose(obs, this.points(), iters, faceScale)) { this.reset(); return false; }
     if (doExpr) {
       const calibrating = this.calib < CALIB_FRAMES;
-      this.solveShape(obs, faceScale, calibrating);
+      this.solveShape(obs, faceScale, calibrating);   // quick per-frame shape while learning; keyframes correct it
       if (sig) this.solveTongue(obs, sig, faceScale);
       this.solveMouth(faceScale, obs);
-      if (calibrating) {
+      if (ID_JOINT) {
+        this.nFrames++;
+        if (calibrating ? this.nFrames % ID_KEY_EVERY === 0 : this.nFrames % ID_KEY_EVERY_LATER === 0) this.addKey(obs, faceScale);
+        if (calibrating) {
+          this.calib++;
+          if (this.calib % 2 === 0) manip.updateIdentity();
+          if (this.calib === CALIB_FRAMES) { this.refineIdentity(3); manip.updateIdentity(); this.solveShape(obs, faceScale, false); }
+        } else if (this.nFrames % 15 === 0) {   // keep refining in small steps: 4 keyframes refitted, then the shape
+          this.refineIdentity(1, 4); manip.updateIdentity();
+        }
+      } else if (calibrating) {
         this.calib++;
         if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) manip.updateIdentity();
       }
@@ -1952,6 +2048,7 @@ function setupOsc() {
   osc.input('pSmoothing', 'tracking/smoothing', 'Smoothing (off by default: no lag)', 'Tracking');
   osc.input('tExpr', 'tracking/expressions', 'Track expressions', 'Tracking');
   osc.button('btnCalib', 'tracking/recalibrate', 'Learn my face again', 'Tracking');
+  osc.add({address: 'tracking/shape_from_keyframes', label: 'Learn the head shape from keyframes spread over time (as Google\'s fitter)', group: 'Tracking', type: 'bool', get: () => ID_JOINT, set: (v) => { ID_JOINT = v; fit.recalibrate(); }});
   const tune = (name, label, min, max, get, set, note) => osc.add({address: `tracking/${name}`, label, group: 'Tracking (advanced)', type: 'float', min, max, get, set, note});
   tune('mouth_weight', 'Extra weight on lip & teeth landmarks', 0, 10, () => MOUTH_W, (v) => { MOUTH_W = v; });
   tune('sticky_gap', 'Sticky lips: close gaps below (mm)', 0, 5, () => STICKY_GAP * 1000, (v) => { STICKY_GAP = v / 1000; });

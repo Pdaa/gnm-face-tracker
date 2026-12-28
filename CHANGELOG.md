@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.20.0 — 2026-12-28 · [6e18420](https://github.com/Pdaa/gnm-face-tracker/commit/6e1842069ed71b5dc9fce6e2a6b566cf1e5f3bac)
+## v1.21.0 — 2026-12-28 · [3e7c9a4](https://github.com/Pdaa/gnm-face-tracker/commit/3e7c9a4fbee4d5eaf0551891af344fabc754fdc5)
+Fitting follows Google's GNM fitter more closely: landmarks on the neck and eyeballs (which follow GNM's neck and eye joints, not the head) are left out, the exact perspective gradient is used, and the head shape is refined from keyframes spread over time (not only the first frames). On Google's own landmarks the head-landmark error drops from 4.0 to 2.6 (Google's offline fitter: 1.5)
+
+## v1.20.0 — 2026-12-28 · [516a4eb](https://github.com/Pdaa/gnm-face-tracker/commit/516a4ebff790989bfd93b43b904065c6db14cdc1)
 Smoothing off by default (no lag behind fast expressions); a Smoothing switch in the panel, ?smooth=1 or OSC /face/tracking/smoothing turns it on
 
 ## v1.19.1 — 2026-12-28 · [6e95985](https://github.com/Pdaa/gnm-face-tracker/commit/6e95985a2d18f8087d9d7ca5ee6885327ab8ca7f)
