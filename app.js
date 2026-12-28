@@ -5,24 +5,29 @@
 //      on the GNM expression / identity coefficients.
 //   4. WebGL2 renders the GNM Head mesh; blendshapes are applied on the GPU.
 import {setupVersion} from './version.js';
+import {createOsc} from './osc.js';
 import {loadLiteRt, loadAndCompile, Tensor} from './lib/litert.js';
 
 const params = new URLSearchParams(location.search);
 const $ = (id) => document.getElementById(id);
+// OSC in (see osc.js and setupOsc below)
+const osc = createOsc({app: 'face', title: 'GNM Face Tracker', version: new URL(import.meta.url).searchParams.get('v') || 'dev',
+  port: 9990, wsPort: 9980, relayFile: 'gnm_relay.py'});
 const ROI = 448;
 const NO_FACE_SIGMA = 0.05;       // median normalised sigma above this = no face
 const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
 const EXPR_REG = 3e-5, ID_REG = 3e-5;
-const TONGUE_REG = Number(params.get('treg')) || 3e-4;
-const COLLIDE_W = Number(params.get('cw')) || 10;
+// tracking settings: from the URL, and changeable live over OSC (/face/tracking/…)
+let TONGUE_REG = Number(params.get('treg')) || 3e-4;   // the tongue is often hidden: keep it calmer than the face
+let COLLIDE_W = Number(params.get('cw')) || 10;       // weight of mouth collisions vs a landmark
 // Sticky lips (GNM's fitter, losses/sticky_lips.py): lips that are almost
 // touching are pulled shut, instead of hovering a hair apart.
-const STICKY_GAP = (Number(params.get('sg')) || 1.5) / 1000, STICKY_W = params.has('sw') ? Number(params.get('sw')) : 3;
+let STICKY_GAP = (Number(params.get('sg')) || 1.5) / 1000, STICKY_W = params.has('sw') ? Number(params.get('sw')) : 3;
 // Extra weight on the mouth landmarks (lips and teeth) for the lips and jaw, so
 // the lips follow the mouth instead of being outvoted by the rest of the face.
-const MOUTH_W = params.has('mw') ? Number(params.get('mw')) : 3;     // weight of mouth collisions vs a landmark   // the tongue is often hidden: keep it calmer than the face
-const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
+let MOUTH_W = params.has('mw') ? Number(params.get('mw')) : 3;
+let DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
 const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
 // --------------------------------------------------------------------------
@@ -38,7 +43,7 @@ const files = {
   o2p: ['models/openxr_to_pca.bin', 104e3],
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
-  col: ['models/head_col.bin', 18e3],
+  col: ['models/head_col2.bin', 18e3],
   tongue: ['models/head_mouth4.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
@@ -155,6 +160,7 @@ const sender = {
     ws.onopen = () => { this.setStatus('ok', 'connected'); this.pushedSaved = false; };
     ws.onmessage = (ev) => {   // the relay reports its outputs
       let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.type === 'osc') { osc.handle(m.address, m.args || []); return; }
       if (m.type !== 'config') return;
       const saved = outputs.load();
       if (saved && !this.pushedSaved) { this.pushedSaved = true; this.sendConfig(saved); return; }
@@ -1266,12 +1272,17 @@ function buildPanel() {
         inp.oninput = () => set(Number(inp.value));
         inp.ondblclick = () => set(0);
         sliders.push({tab: t, set});
+        osc.add({address: `${t}/${it.id}`, label: it.label, group: `Panel: ${t} · ${g.group}`, type: 'float', min: it.min, max: it.max,
+          unit: t === 'pose' ? 'degrees' : (it.comp !== undefined ? 'sigma' : undefined), get: () => manip.values[it.id] || 0, set: (v) => set(v)});
         card.appendChild(row);
       }
       page.appendChild(card);
     }
     head.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => setMode(t, b.dataset.mode)));
     head.querySelector('.preset').onclick = () => sliders.filter((x) => x.tab === t).forEach((x) => x.set(0));
+    osc.add({address: `${t}/mode`, label: `${t[0].toUpperCase() + t.slice(1)} mode`, group: `Panel: ${t}`, type: 'enum',
+      options: MODES[t].map((m) => m[0]), get: () => manip.mode[t], set: (v) => setMode(t, v)});
+    osc.add({address: `${t}/reset`, label: `Reset ${t} sliders`, group: `Panel: ${t}`, type: 'trigger', run: () => head.querySelector('.preset').click()});
     body.appendChild(page);
   }
   function setMode(t, m) {
@@ -1696,7 +1707,7 @@ let pendingSend = null;
 const stage = $('stage');
 const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
 const stats = {frames: 0, tracked: 0, rms: [], poses: [], shown: [], exprShown: [], lmMs: [], fitMs: []};
-window.__gnm = {stats, fit, tracker, get H() { return H; }, get sender() { return sender; }};
+window.__gnm = {stats, fit, tracker, osc, get H() { return H; }, get sender() { return sender; }};
 const smoothExpr = new OneEuro(2.0, 0.25), smoothRot = new RotSmoother(1.2, 0.6), smoothPos = new OneEuro(1.2, 4.0);
 let lastPred = null;
 
@@ -1914,6 +1925,58 @@ function drawLandmarks(pts, R, t) {
   });
 }
 
+// --------------------------------------------------------------------------
+// OSC in: everything in the page can be set from other apps (via the relay)
+// --------------------------------------------------------------------------
+function setupOsc() {
+  const G = 'Panel: expression';
+  osc.input('pGain', 'expression/exaggerate', 'Exaggerate (multiply the tracked expression)', G);
+  osc.input('pFreeze', 'expression/freeze', 'Freeze face (hold expression & pose)', G);
+  osc.button('pResetAll', 'panel/reset', 'Reset the whole panel', 'Panel');
+  osc.input('pCollide', 'tracking/collide', 'Teeth & tongue behind lips (mouth collisions)', 'Tracking');
+  osc.input('pSticky', 'tracking/sticky', 'Sticky lips', 'Tracking');
+  osc.input('tExpr', 'tracking/expressions', 'Track expressions', 'Tracking');
+  osc.button('btnCalib', 'tracking/recalibrate', 'Learn my face again', 'Tracking');
+  const tune = (name, label, min, max, get, set, note) => osc.add({address: `tracking/${name}`, label, group: 'Tracking (advanced)', type: 'float', min, max, get, set, note});
+  tune('mouth_weight', 'Extra weight on lip & teeth landmarks', 0, 10, () => MOUTH_W, (v) => { MOUTH_W = v; });
+  tune('sticky_gap', 'Sticky lips: close gaps below (mm)', 0, 5, () => STICKY_GAP * 1000, (v) => { STICKY_GAP = v / 1000; });
+  tune('sticky_weight', 'Sticky lips strength', 0, 10, () => STICKY_W, (v) => { STICKY_W = v; });
+  tune('collide_weight', 'Mouth collision strength', 0, 30, () => COLLIDE_W, (v) => { COLLIDE_W = v; });
+  tune('tongue_reg', 'Tongue calmness', 0, 0.01, () => TONGUE_REG, (v) => { TONGUE_REG = v; }, 'higher = the tongue moves less');
+  tune('damp', 'Expression damping (ties to the previous frame)', 0, 0.01, () => DAMP, (v) => { DAMP = v; });
+  tune('smooth_expr', 'Expression smoothing (lower = smoother)', 0.05, 10, () => smoothExpr.mc, (v) => { smoothExpr.mc = v; }, 'One Euro min cutoff (Hz)');
+  tune('smooth_rot', 'Head rotation smoothing (lower = smoother)', 0.05, 10, () => smoothRot.f.mc, (v) => { smoothRot.f.mc = v; }, 'One Euro min cutoff (Hz)');
+  tune('smooth_pos', 'Head position smoothing (lower = smoother)', 0.05, 10, () => smoothPos.mc, (v) => { smoothPos.mc = v; }, 'One Euro min cutoff (Hz)');
+  const V = 'View';
+  osc.input('tLandmarks', 'view/points', 'Show landmark points', V);
+  osc.input('tMesh', 'view/mesh_on_face', 'Show mesh on face', V);
+  osc.input('tPanel', 'view/head', 'Show 3D head', V);
+  osc.input('tMirror', 'view/mirror', 'Mirror', V);
+  osc.input('tSide', 'view/panel', 'Show the control panel', V);
+  const ov = (k, label, min, max, unit) => osc.add({address: `view/${k}`, label, group: V, type: 'float', min, max, unit,
+    get: () => orbit[k], set: (v) => { orbit[k] = v; orbit.clamp(); orbit.kick(); }});
+  ov('yaw', '3D view: turn', -180, 180, 'degrees'); ov('pitch', '3D view: tilt', -85, 85, 'degrees'); ov('zoom', '3D view: zoom', 0.35, 5);
+  osc.add({address: 'view/turntable', label: '3D view: turntable', group: V, type: 'bool', get: () => !!orbit.turntable, set: (v) => { orbit.turntable = v; orbit.kick(); }});
+  osc.add({address: 'view/reset', label: '3D view: reset camera', group: V, type: 'trigger', run: () => orbit.reset()});
+  const S = 'Source';
+  osc.button('btnCam', 'source/webcam', 'Start the webcam', S);
+  osc.button('btnSample', 'source/sample', 'Play the sample video', S);
+  const X = 'Export';
+  osc.button('btnShot', 'export/image', 'Save an image', X);
+  osc.input('stlHeight', 'export/stl_height', 'STL height (mm)', X, {type: 'float', min: 10, max: 1000});
+  osc.input('stlBase', 'export/stl_base', 'STL base', X);
+  osc.input('stlEyes', 'export/stl_eyes', 'STL eyes', X);
+  osc.input('stlMouth', 'export/stl_mouth', 'STL mouth', X);
+  osc.button('stlGo', 'export/stl', 'Export STL (downloads a file)', X);
+  $('oscCount').textContent = `${osc.params.size} addresses`;
+  $('oscMap').onclick = () => osc.download();
+  osc.onMessage = (address, args, ok) => {
+    const el = $('oscLast');
+    el.textContent = `${ok ? '✓' : '✗ unknown'} ${address} ${args.map((a) => (typeof a === 'number' ? Math.round(a * 1000) / 1000 : a)).join(' ')}`;
+    el.className = ok ? 'ostatus ok' : 'ostatus';
+  };
+}
+
 function saveImage() {
   const out = document.createElement('canvas');
   const gl = $('glCanvas');
@@ -1949,6 +2012,7 @@ async function main() {
     applyToggles();
     buildPanel();
     initSTL();
+    setupOsc();
     orbit.init();
     // idle 3D head before a source is started
     stage.style.setProperty('--ar', '16/9'); stage.style.setProperty('--arn', String(16 / 9));

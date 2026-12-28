@@ -211,6 +211,12 @@
       <label class="ochk"><input type="checkbox" data-k="invert.pitch"> pitch</label>
       <label class="ochk"><input type="checkbox" data-k="invert.roll"> roll</label>
     </div>
+    <div class="ogroup">
+      <div class="ohead" style="cursor:default">OSC in <span class="odim">— other apps control this page · port 9990 · <span id="oscCount"></span></span></div>
+      <div class="ofields"><button id="oscMap" title="Every OSC address this page accepts, with ranges and current values">Download OSC map (.json)</button>
+        <span class="odim">needs the relay + Send to apps</span></div>
+      <div id="oscLast" class="ostatus">no OSC received yet</div>
+    </div>
     <div id="outStatus" class="ostatus">Start the relay and tick Send to apps to apply.</div>
   </div>
 </header>
@@ -289,6 +295,6 @@
   <div id="support" style="color:var(--dim)"></div>
 </main>
 <script src="support.js?v=1.10.0" data-app="gnm-face-tracker"></script>
-<script type="module" src="app.js?v=1.15.0"></script>
+<script type="module" src="app.js?v=1.16.0"></script>
 </body>
 </html>

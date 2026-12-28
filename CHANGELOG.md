@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.15.0 — 2026-12-28 · [5b2465a](https://github.com/Pdaa/gnm-face-tracker/commit/5b2465af7d40a25deaa6de61c435651451429f5a)
+## v1.16.0 — 2026-12-28 · [309afeb](https://github.com/Pdaa/gnm-face-tracker/commit/309afebf92b431b562fcf08d3f1e63f52e40cb96)
+OSC in: every parameter can be set over OSC through the relay (port 9990), with a downloadable OSC map (.json) in the Outputs menu; inner lip rim coloured as lip, not mouth interior
+
+## v1.15.0 — 2026-12-28 · [42219c9](https://github.com/Pdaa/gnm-face-tracker/commit/42219c9febc7bc51224414caa9c9cfd05fa1dd88)
 Sticky lips only when the landmarks say the lips are shut (no more closed model mouth while showing teeth); lips and teeth landmarks count 3x more for the lips and jaw
 
 ## v1.14.0 — 2026-12-28 · [2ff83ea](https://github.com/Pdaa/gnm-face-tracker/commit/2ff83eadd054251f08ed540062081fdc899fe578)

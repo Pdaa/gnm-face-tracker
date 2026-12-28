@@ -54,6 +54,12 @@ Options:
                      gnm_webcam.py --udp). Repeatable.
   --ws-port N        WebSocket port the web page connects to (default 9980).
   --quiet            Don't print the live status line.
+
+OSC in (control the web page from Max, TouchOSC, etc.):
+  --osc-in HOST:PORT  Listen for OSC (default 127.0.0.1:9990). Every address
+                      the page accepts is in its OSC map (Outputs menu ->
+                      Download OSC map). Use 0.0.0.0:9990 for other devices.
+  --no-osc-in         Don't listen.
 """
 
 from __future__ import annotations
@@ -410,6 +416,61 @@ def parse_target(s: str):
   return (host, int(port))
 
 
+
+# ---- OSC IN: control the web page from other apps -------------------------
+def _osc_read_str(data: bytes, i: int):
+  j = data.index(b'\0', i)
+  return data[i:j].decode('utf-8', 'replace'), (j + 4) & ~3
+
+
+def osc_parse(data: bytes, out: list | None = None) -> list:
+  """OSC packet -> [(address, [args])]; bundles are unpacked."""
+  out = [] if out is None else out
+  if data.startswith(b'#bundle\0'):
+    i = 16
+    while i + 4 <= len(data):
+      n = struct.unpack('>i', data[i:i + 4])[0]; i += 4
+      osc_parse(data[i:i + n], out); i += n
+    return out
+  addr, i = _osc_read_str(data, 0)
+  if not addr.startswith('/'):
+    return out
+  args = []
+  if i < len(data) and data[i:i + 1] == b',':
+    tags, i = _osc_read_str(data, i)
+    for t in tags[1:]:
+      if t == 'i': args.append(struct.unpack('>i', data[i:i + 4])[0]); i += 4
+      elif t == 'f': args.append(round(struct.unpack('>f', data[i:i + 4])[0], 6)); i += 4
+      elif t == 'd': args.append(struct.unpack('>d', data[i:i + 8])[0]); i += 8
+      elif t == 'h': args.append(struct.unpack('>q', data[i:i + 8])[0]); i += 8
+      elif t in 'sS': v, i = _osc_read_str(data, i); args.append(v)
+      elif t == 'T': args.append(True)
+      elif t == 'F': args.append(False)
+      elif t == 'N': args.append(None)
+      elif t == 'b': n = struct.unpack('>i', data[i:i + 4])[0]; i = (i + 4 + n + 3) & ~3
+      else: break
+  out.append((addr, args))
+  return out
+
+
+class OscIn(asyncio.DatagramProtocol):
+  """Receives OSC and passes each message to the connected web page(s)."""
+  def __init__(self, clients: set, quiet: bool):
+    self.clients, self.quiet, self.n = clients, quiet, 0
+
+  def datagram_received(self, data, addr):
+    try:
+      msgs = osc_parse(data)
+    except (ValueError, struct.error, IndexError):
+      return
+    for address, args in msgs:
+      text = ws_text_frame(json.dumps({'type': 'osc', 'address': address, 'args': args}))
+      for w in list(self.clients):
+        try: w.write(text)
+        except Exception: self.clients.discard(w)
+      self.n += 1
+
+
 def main():
   p = argparse.ArgumentParser(description='GNM Face Tracker relay (WebSocket -> Unreal Live Link / OSC / UDP). '
                                           'All outputs can also be set from the web page (Outputs menu).')
@@ -427,6 +488,10 @@ def main():
   p.add_argument('--invert-yaw', action='store_true')
   p.add_argument('--invert-pitch', action='store_true')
   p.add_argument('--invert-roll', action='store_true')
+  p.add_argument('--osc-in', default='127.0.0.1:9990', metavar='HOST:PORT',
+                 help='Listen for OSC that controls the web page (default 127.0.0.1:9990; '
+                      '0.0.0.0:9990 to accept it from other devices, e.g. a phone)')
+  p.add_argument('--no-osc-in', action='store_true')
   p.add_argument('--allow-origin', action='append', default=[], metavar='URL',
                  help='Extra web page origin allowed to connect (default: pdaa.github.io and local pages)')
   a = p.parse_args()
@@ -452,6 +517,10 @@ def main():
       'invert': {'yaw': a.invert_yaw, 'pitch': a.invert_pitch, 'roll': a.invert_roll},
   })
   relay = Relay(cfg)
+  clients = set()                       # connected web pages (OSC in goes to them)
+  oih, oip = parse_target(a.osc_in)
+  _describe = relay.describe
+  relay.describe = lambda: _describe() + ([] if a.no_osc_in else [f'OSC in <- {oih}:{oip}  (controls the page; see the OSC map)'])
   stats = {'n': 0, 't': time.time()}
 
   def show_outputs(title):
@@ -466,6 +535,7 @@ def main():
       if not await ws_handshake(reader, writer, a.allow_origin):
         return
       connected = True
+      clients.add(writer)
       print(f'\nweb page connected ({peer[0]})', flush=True)
       writer.write(ws_text_frame(json.dumps({'type': 'config', 'config': relay.cfg, 'outputs': relay.describe()})))
       await writer.drain()
@@ -495,6 +565,7 @@ def main():
     except (asyncio.IncompleteReadError, ConnectionError, asyncio.LimitOverrunError):
       pass
     finally:
+      clients.discard(writer)
       if connected:
         print('\nweb page disconnected', flush=True)
       writer.close()
@@ -507,6 +578,12 @@ def main():
     print('  press Ctrl+C to stop\n', flush=True)
     async with server:
       asyncio.create_task(relay.livelink_loop())
+      if not a.no_osc_in:
+        try:
+          await asyncio.get_running_loop().create_datagram_endpoint(lambda: OscIn(clients, a.quiet), local_addr=(oih, oip))
+          print(f'  OSC in: listening on {oih}:{oip}', flush=True)
+        except OSError as e:
+          print(f'  OSC in: could not listen on {oih}:{oip} ({e})', flush=True)
       await server.serve_forever()
 
   try:
