@@ -19,8 +19,10 @@ const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
 const EXPR_REG = 3e-5, ID_REG = 3e-5;
 // tracking settings: from the URL, and changeable live over OSC (/face/tracking/…)
-let TONGUE_REG = Number(params.get('treg')) || 3e-4;   // the tongue is often hidden: keep it calmer than the face
+let TONGUE_REG = Number(params.get('treg')) || 3e-5;   // the tongue is often hidden: keep it calmer than the face
 let COLLIDE_W = Number(params.get('cw')) || 10;       // weight of mouth collisions vs a landmark
+// tongue gate: lips apart at least this much, and the tongue tip this far past the lower lip (face units)
+let TG_GAP0 = Number(params.get('tgap')) || 0.005, TG_PAST0 = params.has('tp0') ? Number(params.get('tp0')) : 0.0, TG_PAST1 = Number(params.get('tp1')) || 0.02;
 // Sticky lips (GNM's fitter, losses/sticky_lips.py): lips that are almost
 // touching are pulled shut, instead of hovering a hair apart.
 let STICKY_GAP = (Number(params.get('sg')) || 1.5) / 1000, STICKY_W = params.has('sw') ? Number(params.get('sw')) : 3;
@@ -44,7 +46,7 @@ const files = {
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
   col: ['models/head_col2.bin', 18e3],
-  tongue: ['models/head_mouth4.json', 0.3e3],
+  tongue: ['models/head_mouth5.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -663,7 +665,7 @@ const fit = {
     const J = new Float64Array(NM), ju = new Float64Array(NM), jv = new Float64Array(NM);
     for (let it = 0; it < 3; it++) {
       const X = this.mouthPoints();
-      const cols = useCol ? this.collisions(X, (n) => n !== 'tongue') : [];
+      const cols = useCol ? this.collisions(X, (n) => !n.startsWith('tongue')) : [];
       const sticks = useSticky ? this.stickyPairs(X) : [];
       if (it === 0) { this.mouthHits = cols.length; this.stickyHits = sticks.length; }
       if (!cols.length && !sticks.length && !useLm) return;
@@ -717,7 +719,8 @@ const fit = {
       const dx = -R[1], dy = -R[4], dn = Math.hypot(dx, dy) || 1;      // the face's "down" in the image
       const past = ((tip[0] - lo[0]) * dx + (tip[1] - lo[1]) * dy) / dn / faceScale;
       const ss = (a, b, x) => { const v = Math.max(0, Math.min(1, (x - a) / (b - a))); return v * v * (3 - 2 * v); };
-      open = ss(0.01, 0.04, gap) * ss(0.005, 0.03, past);
+      // a tongue out over the lower lip keeps the lips only a little apart: the tip decides
+      open = ss(TG_GAP0, TG_GAP0 * 3, gap) * ss(TG_PAST0, TG_PAST1, past);
       this.mouthOpen = open; this.tonguePast = past; this.lipGap = gap;
     }
     const regScale = 1 + 400 * (1 - open);
@@ -744,7 +747,7 @@ const fit = {
       }
       if (H.mouth && this.collide) {   // lips/cheeks must stay outside the tongue: push the tongue back
         const s = f / Math.max(t[2], 1e-3) / faceScale, wc = (COLLIDE_W * s) ** 2;
-        const cols = this.collisions(this.mouthPoints(), (n) => n === 'tongue');
+        const cols = this.collisions(this.mouthPoints(), (n) => n.startsWith('tongue'));
         this.tongueHits = cols.length;
         const J = new Float64Array(NTG);
         for (const c of cols) {
@@ -1943,6 +1946,9 @@ function setupOsc() {
   tune('sticky_weight', 'Sticky lips strength', 0, 10, () => STICKY_W, (v) => { STICKY_W = v; });
   tune('collide_weight', 'Mouth collision strength', 0, 30, () => COLLIDE_W, (v) => { COLLIDE_W = v; });
   tune('tongue_reg', 'Tongue calmness', 0, 0.01, () => TONGUE_REG, (v) => { TONGUE_REG = v; }, 'higher = the tongue moves less');
+  tune('tongue_gap', 'Tongue: lips must be this far apart', 0, 0.05, () => TG_GAP0, (v) => { TG_GAP0 = v; }, 'face units (lip gap / face size)');
+  tune('tongue_past_start', 'Tongue: start letting it out when the tip is this far past the lower lip', -0.03, 0.05, () => TG_PAST0, (v) => { TG_PAST0 = v; }, 'face units');
+  tune('tongue_past_full', 'Tongue: fully free when the tip is this far past the lower lip', -0.02, 0.08, () => TG_PAST1, (v) => { TG_PAST1 = v; }, 'face units');
   tune('damp', 'Expression damping (ties to the previous frame)', 0, 0.01, () => DAMP, (v) => { DAMP = v; });
   tune('smooth_expr', 'Expression smoothing (lower = smoother)', 0.05, 10, () => smoothExpr.mc, (v) => { smoothExpr.mc = v; }, 'One Euro min cutoff (Hz)');
   tune('smooth_rot', 'Head rotation smoothing (lower = smoother)', 0.05, 10, () => smoothRot.f.mc, (v) => { smoothRot.f.mc = v; }, 'One Euro min cutoff (Hz)');

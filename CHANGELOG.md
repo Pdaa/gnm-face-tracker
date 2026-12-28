@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.16.0 — 2026-12-28 · [309afeb](https://github.com/Pdaa/gnm-face-tracker/commit/309afebf92b431b562fcf08d3f1e63f52e40cb96)
+## v1.17.0 — 2026-12-28 · [72ae434](https://github.com/Pdaa/gnm-face-tracker/commit/72ae434535b280c98f972e2c1ebf86163ad4937f)
+Tongue: Google's three tongue collision shapes (tip, middle, back) instead of one hull, the tongue is let out when its tip passes the lower lip (no wide-open mouth needed), and 10x less tongue stiffness — tongue-out now follows the landmarks; tongue gate settings over OSC
+
+## v1.16.0 — 2026-12-28 · [9556a4e](https://github.com/Pdaa/gnm-face-tracker/commit/9556a4ee6f80a90308c19d53c3b26db06bb9af87)
 OSC in: every parameter can be set over OSC through the relay (port 9990), with a downloadable OSC map (.json) in the Outputs menu; inner lip rim coloured as lip, not mouth interior
 
 ## v1.15.0 — 2026-12-28 · [42219c9](https://github.com/Pdaa/gnm-face-tracker/commit/42219c9febc7bc51224414caa9c9cfd05fa1dd88)
