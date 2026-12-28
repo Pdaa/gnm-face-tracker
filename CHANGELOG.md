@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.19.1 — 2026-12-28 · [ec3fdd9](https://github.com/Pdaa/gnm-face-tracker/commit/ec3fdd9cdd03ea38dfe48a6e23d978fe70bc9893)
+## v1.20.0 — 2026-12-28 · [6e18420](https://github.com/Pdaa/gnm-face-tracker/commit/6e1842069ed71b5dc9fce6e2a6b566cf1e5f3bac)
+Smoothing off by default (no lag behind fast expressions); a Smoothing switch in the panel, ?smooth=1 or OSC /face/tracking/smoothing turns it on
+
+## v1.19.1 — 2026-12-28 · [6e95985](https://github.com/Pdaa/gnm-face-tracker/commit/6e95985a2d18f8087d9d7ca5ee6885327ab8ca7f)
 The sample dropdown shows the clip given in the link (?video=…)
 
 ## v1.19.0 — 2026-12-28 · [6674fb9](https://github.com/Pdaa/gnm-face-tracker/commit/6674fb99d7fba82ae95e31b062da5742068bb0b4)

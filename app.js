@@ -1258,7 +1258,8 @@ function buildPanel() {
       ex.innerHTML = `<div class="prow"><label title="Multiply the tracked expression">Exaggerate</label><input type="range" min="0" max="3" step="0.01" value="1" id="pGain"><output>×1.00</output></div>
         <div class="prow"><label title="Hold the current tracked expression and pose">Freeze face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>
         <div class="prow"><label title="Keep lips and cheeks outside the teeth and tongue (GNM's mouth collision test). Untick to compare.">Teeth & tongue behind lips</label><input type="checkbox" id="pCollide" checked><span class="pnote" id="pCollideNote">mouth collision test</span></div>
-        <div class="prow"><label title="Lips that almost touch are pulled shut, as in GNM's own fitter (sticky lips). Untick to compare.">Sticky lips</label><input type="checkbox" id="pSticky" checked><span class="pnote" id="pStickyNote">closes near-shut lips</span></div>`;
+        <div class="prow"><label title="Lips that almost touch are pulled shut, as in GNM's own fitter (sticky lips). Untick to compare.">Sticky lips</label><input type="checkbox" id="pSticky" checked><span class="pnote" id="pStickyNote">closes near-shut lips</span></div>
+        <div class="prow"><label title="Smooth the shown and sent face and head over time: steadier, but it trails fast expressions a little. Off by default.">Smoothing</label><input type="checkbox" id="pSmoothing"><span class="pnote">off = no lag</span></div>`;
       page.appendChild(ex);
     }
     for (const g of PANEL[t]) {
@@ -1313,6 +1314,8 @@ function buildPanel() {
   $('pCollide').onchange = (e) => { fit.collide = e.target.checked; };
   $('pSticky').checked = fit.sticky;
   $('pSticky').onchange = (e) => { fit.sticky = e.target.checked; };
+  $('pSmoothing').checked = SMOOTH;
+  $('pSmoothing').onchange = (e) => { SMOOTH = e.target.checked; smoothExpr.reset(); smoothRot.reset(); smoothPos.reset(); };
   $('pFreeze').onchange = (e) => {
     manip.frozen = e.target.checked && view.R ? {e: Float64Array.from(view.e), R: view.R.slice(), t: view.t.slice()} : null;
     if (e.target.checked && !manip.frozen) e.target.checked = false;
@@ -1717,6 +1720,8 @@ const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: 
 const stats = {frames: 0, tracked: 0, rms: [], poses: [], shown: [], exprShown: [], lmMs: [], fitMs: []};
 window.__gnm = {stats, fit, tracker, osc, get H() { return H; }, get sender() { return sender; }};
 const smoothExpr = new OneEuro(2.0, 0.25), smoothRot = new RotSmoother(1.2, 0.6), smoothPos = new OneEuro(1.2, 4.0);
+// smoothing of what's shown and sent: off by default (no lag behind fast expressions); ?smooth=1 or the panel switch turns it on
+let SMOOTH = params.get('smooth') === '1';
 let lastPred = null;
 
 function applyToggles() {
@@ -1839,8 +1844,8 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   const FRONT = [1, 0, 0, 0, -1, 0, 0, 0, -1];   // face looking at the camera
   let R = null, t = null, trackedE = null, live = ok || holding;
   if (ok) {
-    const e = smoothExpr.filter(fit.full(), dt);
-    R = smoothRot.filter(fit.R, dt); t = Array.from(smoothPos.filter(fit.t, dt));
+    const e = SMOOTH ? smoothExpr.filter(fit.full(), dt) : fit.full();
+    R = SMOOTH ? smoothRot.filter(fit.R, dt) : fit.R.slice(); t = Array.from(SMOOTH ? smoothPos.filter(fit.t, dt) : fit.t);
     view.R = R; view.t = t; view.e = Float64Array.from(e); view.pts = lastPred.pts; view.time = performance.now();
     trackedE = e;
     const eu = eulerDeg(R);
@@ -1944,6 +1949,7 @@ function setupOsc() {
   osc.button('pResetAll', 'panel/reset', 'Reset the whole panel', 'Panel');
   osc.input('pCollide', 'tracking/collide', 'Teeth & tongue behind lips (mouth collisions)', 'Tracking');
   osc.input('pSticky', 'tracking/sticky', 'Sticky lips', 'Tracking');
+  osc.input('pSmoothing', 'tracking/smoothing', 'Smoothing (off by default: no lag)', 'Tracking');
   osc.input('tExpr', 'tracking/expressions', 'Track expressions', 'Tracking');
   osc.button('btnCalib', 'tracking/recalibrate', 'Learn my face again', 'Tracking');
   const tune = (name, label, min, max, get, set, note) => osc.add({address: `tracking/${name}`, label, group: 'Tracking (advanced)', type: 'float', min, max, get, set, note});

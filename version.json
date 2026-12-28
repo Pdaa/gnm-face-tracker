@@ -1,5 +1,5 @@
 {
-  "version": "1.19.1",
+  "version": "1.20.0",
   "date": "2026-12-28",
-  "notes": "The sample dropdown shows the clip given in the link (?video=\u2026)"
+  "notes": "Smoothing off by default (no lag behind fast expressions); a Smoothing switch in the panel, ?smooth=1 or OSC /face/tracking/smoothing turns it on"
 }
