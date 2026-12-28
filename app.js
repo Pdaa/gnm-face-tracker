@@ -13,7 +13,8 @@ const NO_FACE_SIGMA = 0.05;       // median normalised sigma above this = no fac
 const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
 const EXPR_REG = 3e-5, ID_REG = 3e-5;
-const TONGUE_REG = Number(params.get('treg')) || 3e-4;   // the tongue is often hidden: keep it calmer than the face
+const TONGUE_REG = Number(params.get('treg')) || 3e-4;
+const COLLIDE_W = Number(params.get('cw')) || 10;     // weight of mouth collisions vs a landmark   // the tongue is often hidden: keep it calmer than the face
 const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
 const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
@@ -31,7 +32,7 @@ const files = {
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
   col: ['models/head_col.bin', 18e3],
-  tongue: ['models/head_mouth2.json', 0.3e3],
+  tongue: ['models/head_mouth3.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -327,6 +328,35 @@ const tracker = {
 // GNM Head data + live fitter
 // --------------------------------------------------------------------------
 let H = null;       // head data
+// Mouth collisions, as in GNM's own fitter (gnm/prediction/fitter/losses/
+// convex_hull.py): lip and cheek points must stay outside convex hulls of the
+// tongue and of each row of teeth (2 mm skin margin). We test 400 lip/cheek
+// points against the hulls, deformed with the current coefficients.
+const COLLIDE_PAD = 0.002, LIP0 = 200;          // lower face (lips, jaw) = expression components 200..349
+function setupMouthCollisions(meta, {V, NE, NI, NTG, T, exprQ, idQ, seR, siR, B, L, P}) {
+  if (!meta.hulls || !meta.mouth_query) return null;
+  const sIdx = new Map(), S = [];
+  const add = (v) => { if (!sIdx.has(v)) { sIdx.set(v, S.length); S.push(v); } return sIdx.get(v); };
+  const query = meta.mouth_query.map(add);
+  const hulls = Object.entries(meta.hulls).map(([name, h]) => ({name, verts: h.verts.map(add), tris: h.tris.map((t) => t.map(add))}));
+  const nS = S.length, NX = NE + NTG, NP = NX + NI;
+  const Ts = new Float64Array(nS * 3), Bs = new Float32Array(NP * nS * 3);
+  S.forEach((v, i) => { for (let c = 0; c < 3; c++) Ts[i * 3 + c] = T[v * 3 + c]; });
+  for (let p = 0; p < NP; p++) {
+    const q = p < NX ? exprQ : idQ, k = p < NX ? p : p - NX, sc = p < NX ? seR[k] : siR[k], off = k * V * 3;
+    S.forEach((v, i) => { const o = (p * nS + i) * 3; Bs[o] = q[off + v * 3] * sc; Bs[o + 1] = q[off + v * 3 + 1] * sc; Bs[o + 2] = q[off + v * 3 + 2] * sc; });
+  }
+  // landmark "stiffness" of the lower-face components: sum over landmarks of B^T B
+  // (3D, so it doesn't depend on head pose): how much moving them would cost the fit
+  const NM = Math.max(0, Math.min(NE, 350) - LIP0), AL = new Float64Array(NM * NM), n3 = L * 3;
+  for (let a = 0; a < NM; a++) for (let b = a; b < NM; b++) {
+    const oa = (LIP0 + a) * n3, ob = (LIP0 + b) * n3; let sum = 0;
+    for (let i = 0; i < n3; i++) sum += B[oa + i] * B[ob + i];
+    AL[a * NM + b] = AL[b * NM + a] = sum;
+  }
+  return {S, nS, NX, NP, Ts, Bs, query, hulls, NM, AL, X: new Float64Array(nS * 3)};
+}
+
 function setupHead(buf) {
   const meta = JSON.parse(new TextDecoder().decode(buf.meta));
   if (buf.tongue) Object.assign(meta, JSON.parse(new TextDecoder().decode(buf.tongue)));
@@ -363,7 +393,8 @@ function setupHead(buf) {
     tgL.forEach((l, j) => { const v = idx[l] * 3, o = (k * tgL.length + j) * 3; Bt[o] = exprQ[off + v] * sc; Bt[o + 1] = exprQ[off + v + 1] * sc; Bt[o + 2] = exprQ[off + v + 2] * sc; });
   }
   const lipU = meta.upper_inner_lip || [], lipL = meta.lower_inner_lip || [], tgTip = meta.tongue_tip || [];
-  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt, lipU, lipL, tgTip,
+  const mouth = setupMouthCollisions(meta, {V, NE, NI, NTG, T, exprQ, idQ, seR, siR, B, L, P});
+  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt, lipU, lipL, tgTip, mouth,
        skin: new Uint8Array(buf.skin), col: new Uint8Array(buf.col), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
@@ -488,6 +519,81 @@ const fit = {
       else this.alpha[p - NE] = Math.max(-4, Math.min(4, this.alpha[p - NE] + dv));
     }
   },
+  // current shape at the mouth-collision vertices (lip/cheek points + hull vertices)
+  mouthPoints() {
+    const M = H.mouth, {nS, NX, NP, Ts, Bs} = M, X = M.X, n = nS * 3;
+    X.set(Ts);
+    for (let p = 0; p < NP; p++) {
+      const c = p < H.NE ? this.beta[p] : p < NX ? this.tongue[p - H.NE] : this.alpha[p - NX];
+      if (!c) continue;
+      const o = p * n;
+      for (let i = 0; i < n; i++) X[i] += c * Bs[o + i];
+    }
+    return X;
+  },
+  // lip/cheek points inside a hull: [{q, u, n, e}] with e = how far inside the 2 mm margin
+  collisions(X, which) {
+    const M = H.mouth, out = [];
+    for (const h of M.hulls) {
+      if (!which(h.name)) continue;
+      const nT = h.tris.length, nrm = new Float64Array(nT * 3), off = new Float64Array(nT), sup = new Int32Array(nT);
+      let cx = 0, cy = 0, cz = 0;
+      for (const v of h.verts) { cx += X[3 * v]; cy += X[3 * v + 1]; cz += X[3 * v + 2]; }
+      cx /= h.verts.length; cy /= h.verts.length; cz /= h.verts.length;
+      for (let t = 0; t < nT; t++) {
+        const [a, b, c] = h.tris[t];
+        const e1 = [X[3 * b] - X[3 * a], X[3 * b + 1] - X[3 * a + 1], X[3 * b + 2] - X[3 * a + 2]];
+        const e2 = [X[3 * c] - X[3 * a], X[3 * c + 1] - X[3 * a + 1], X[3 * c + 2] - X[3 * a + 2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1], ny = e1[2] * e2[0] - e1[0] * e2[2], nz = e1[0] * e2[1] - e1[1] * e2[0];
+        const l = Math.hypot(nx, ny, nz); if (l < 1e-12) { off[t] = 1e9; continue; }
+        nx /= l; ny /= l; nz /= l;
+        if (nx * (X[3 * a] - cx) + ny * (X[3 * a + 1] - cy) + nz * (X[3 * a + 2] - cz) < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        let best = -Infinity, bu = h.verts[0];
+        for (const v of h.verts) { const d = nx * X[3 * v] + ny * X[3 * v + 1] + nz * X[3 * v + 2]; if (d > best) { best = d; bu = v; } }
+        nrm[3 * t] = nx; nrm[3 * t + 1] = ny; nrm[3 * t + 2] = nz; off[t] = best; sup[t] = bu;
+      }
+      for (const q of M.query) {
+        let d = -Infinity, bt = 0;
+        for (let t = 0; t < nT; t++) {
+          if (off[t] > 1e8) continue;
+          const s = nrm[3 * t] * X[3 * q] + nrm[3 * t + 1] * X[3 * q + 1] + nrm[3 * t + 2] * X[3 * q + 2] - off[t];
+          if (s > d) { d = s; bt = t; }
+          if (d >= COLLIDE_PAD) break;                 // clearly outside: stop early
+        }
+        if (d < COLLIDE_PAD) out.push({q, u: sup[bt], n: [nrm[3 * bt], nrm[3 * bt + 1], nrm[3 * bt + 2]], e: COLLIDE_PAD - d, hull: h.name});
+      }
+    }
+    return out;
+  },
+  // d(distance)/d(component p) for a collision: n . (dq/dp - du/dp)
+  collisionGrad(col, p) {
+    const M = H.mouth, o = p * M.nS * 3, Bs = M.Bs, n = col.n;
+    return n[0] * (Bs[o + 3 * col.q] - Bs[o + 3 * col.u]) + n[1] * (Bs[o + 3 * col.q + 1] - Bs[o + 3 * col.u + 1]) + n[2] * (Bs[o + 3 * col.q + 2] - Bs[o + 3 * col.u + 2]);
+  },
+  // Teeth through the lips: nudge the lower-face expression just enough to clear
+  // them, while keeping the landmark fit (its local stiffness, H.mouth.AL).
+  solveMouth(faceScale) {
+    const M = H.mouth;
+    if (!M || !M.NM) return;
+    const s = this.K.f / Math.max(this.t[2], 1e-3) / faceScale;    // metres -> face units
+    for (let it = 0; it < 3; it++) {
+      const cols = this.collisions(this.mouthPoints(), (n) => n !== 'tongue');
+      this.mouthHits = cols.length;
+      if (!cols.length) return;
+      const NM = M.NM, A = new Float64Array(NM * NM), g = new Float64Array(NM), wc = (COLLIDE_W * s) ** 2;
+      for (let i = 0; i < NM * NM; i++) A[i] = s * s * M.AL[i];
+      for (let a = 0; a < NM; a++) A[a * NM + a] += EXPR_REG + DAMP;
+      const J = new Float64Array(NM);
+      for (const c of cols) {
+        for (let a = 0; a < NM; a++) J[a] = this.collisionGrad(c, LIP0 + a);
+        for (let a = 0; a < NM; a++) { if (!J[a]) continue; g[a] += wc * J[a] * c.e; for (let b = a; b < NM; b++) A[a * NM + b] += wc * J[a] * J[b]; }
+      }
+      for (let a = 0; a < NM; a++) for (let b = 0; b < a; b++) A[a * NM + b] = A[b * NM + a];
+      const d = solveDense(A, g, NM);
+      if (!d) return;
+      for (let a = 0; a < NM; a++) this.beta[LIP0 + a] += Math.max(-1, Math.min(1, d[a]));
+    }
+  },
   // all fitted expression coefficients: the first NE, then the tongue
   full() { const e = new Float64Array(H.NE + H.NTG); e.set(this.beta); e.set(this.tongue, H.NE); return e; },
   // Tongue components, Gauss-Newton on the tongue landmarks (perspective),
@@ -534,6 +640,16 @@ const fit = {
           for (let b = a; b < NTG; b++) A[a * NTG + b] += w * (ju[a] * ju[b] + jv[a] * jv[b]);
         }
       }
+      if (H.mouth) {   // lips/cheeks must stay outside the tongue: push the tongue back
+        const s = f / Math.max(t[2], 1e-3) / faceScale, wc = (COLLIDE_W * s) ** 2;
+        const cols = this.collisions(this.mouthPoints(), (n) => n === 'tongue');
+        this.tongueHits = cols.length;
+        const J = new Float64Array(NTG);
+        for (const c of cols) {
+          for (let k = 0; k < NTG; k++) J[k] = this.collisionGrad(c, H.NE + k);
+          for (let a = 0; a < NTG; a++) { g[a] += wc * J[a] * c.e; for (let b = a; b < NTG; b++) A[a * NTG + b] += wc * J[a] * J[b]; }
+        }
+      }
       for (let a = 0; a < NTG; a++) {
         for (let b = 0; b < a; b++) A[a * NTG + b] = A[b * NTG + a];
         const reg = TONGUE_REG * (1 + a) * regScale;   // finer tongue components get a stronger prior
@@ -554,6 +670,7 @@ const fit = {
       const calibrating = this.calib < CALIB_FRAMES;
       this.solveShape(obs, faceScale, calibrating);
       if (sig) this.solveTongue(obs, sig, faceScale);
+      this.solveMouth(faceScale);
       if (calibrating) {
         this.calib++;
         if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) manip.updateIdentity();
