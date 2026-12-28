@@ -18,7 +18,10 @@ const TONGUE_REG = Number(params.get('treg')) || 3e-4;
 const COLLIDE_W = Number(params.get('cw')) || 10;
 // Sticky lips (GNM's fitter, losses/sticky_lips.py): lips that are almost
 // touching are pulled shut, instead of hovering a hair apart.
-const STICKY_GAP = (Number(params.get('sg')) || 1.5) / 1000, STICKY_W = params.has('sw') ? Number(params.get('sw')) : 3;     // weight of mouth collisions vs a landmark   // the tongue is often hidden: keep it calmer than the face
+const STICKY_GAP = (Number(params.get('sg')) || 1.5) / 1000, STICKY_W = params.has('sw') ? Number(params.get('sw')) : 3;
+// Extra weight on the mouth landmarks (lips and teeth) for the lips and jaw, so
+// the lips follow the mouth instead of being outvoted by the rest of the face.
+const MOUTH_W = params.has('mw') ? Number(params.get('mw')) : 3;     // weight of mouth collisions vs a landmark   // the tongue is often hidden: keep it calmer than the face
 const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
 const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
@@ -403,6 +406,26 @@ function setupHead(buf) {
   }
   const lipU = meta.upper_inner_lip || [], lipL = meta.lower_inner_lip || [], tgTip = meta.tongue_tip || [];
   const mouth = setupMouthCollisions(meta, {V, NE, NI, NTG, T, exprQ, idQ, seR, siR, B, L, P});
+  // mouth landmarks: lips and teeth (a box around the mouth in the template, minus the tongue)
+  const col0 = new Uint8Array(buf.col), mouthL = [];
+  for (let l = 0; l < L; l++) {
+    const x = lmT[3 * l], y = lmT[3 * l + 1], z = lmT[3 * l + 2];
+    if (Math.abs(x) < 0.03 && y > 0.212 && y < 0.252 && z > 0.105 && col0[idx[l]] !== 6) mouthL.push(l);
+  }
+  if (mouth) {   // their 3D moments for the lower-face components (like H.M, but mouth only)
+    mouth.lm = mouthL;
+    const NM = mouth.NM, n3 = L * 3, AMm = Array.from({length: 6}, () => new Float64Array(NM * NM));
+    const pairs = [[0, 0], [1, 1], [2, 2], [0, 1], [0, 2], [1, 2]];
+    for (let a = 0; a < NM; a++) for (let b = a; b < NM; b++) {
+      const oa = (LIP0 + a) * n3, ob = (LIP0 + b) * n3;
+      pairs.forEach(([i, j], k) => {
+        let sum = 0;
+        for (const l of mouthL) sum += B[oa + 3 * l + i] * B[ob + 3 * l + j] + (i !== j ? B[oa + 3 * l + j] * B[ob + 3 * l + i] : 0);
+        AMm[k][a * NM + b] = AMm[k][b * NM + a] = sum;
+      });
+    }
+    mouth.AM = AMm;
+  }
   H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt, lipU, lipL, tgTip, mouth,
        skin: new Uint8Array(buf.skin), col: new Uint8Array(buf.col), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
@@ -586,7 +609,10 @@ const fit = {
   // surface's normal). Gaps between 0 and STICKY_GAP are pulled shut.
   stickyPairs(X) {
     const st = H.mouth.sticky, out = [];
-    if (!st) return out;
+    // only when the landmarks say the lips are shut (or nearly): never close a mouth that's open
+    const ssg = (a, b, x) => { const v = Math.max(0, Math.min(1, (x - a) / (b - a))); return v * v * (3 - 2 * v); };
+    const gate = 1 - ssg(0.004, 0.01, this.lipGap ?? 0);
+    if (!st || gate <= 0) return out;
     const nrmAt = (G, h, w) => {        // surface normal of a lip grid from its neighbours
       const R = G.length, W = G[0].length, v = (a, b) => G[Math.max(0, Math.min(R - 1, a))][Math.max(0, Math.min(W - 1, b))];
       const a0 = v(h - 1, w), a1 = v(h + 1, w), b0 = v(h, w - 1), b1 = v(h, w + 1);
@@ -611,7 +637,7 @@ const fit = {
         }
         const u = Bg[bh][bw], n = nrmAt(Bg, bh, bw);
         const d = n[0] * (X[3 * p] - X[3 * u]) + n[1] * (X[3 * p + 1] - X[3 * u + 1]) + n[2] * (X[3 * p + 2] - X[3 * u + 2]);
-        if (d > 0 && d < STICKY_GAP) out.push({q: p, u, n, e: -d, w: 1 - Math.max(0, (d / STICKY_GAP - 0.5) * 2) ** 2});
+        if (d > 0 && d < STICKY_GAP) out.push({q: p, u, n, e: -d, w: gate * (1 - Math.max(0, (d / STICKY_GAP - 0.5) * 2) ** 2)});
       }
     }
     return out;
@@ -619,23 +645,39 @@ const fit = {
   // Teeth through the lips, and lips that should stick together: nudge the
   // lower-face expression just enough, while keeping the landmark fit (its
   // local stiffness, H.mouth.AL).
-  solveMouth(faceScale) {
+  solveMouth(faceScale, obs) {
     const M = H.mouth;
     this.mouthHits = 0; this.stickyHits = 0;
     if (!M || !M.NM) return;
     const useCol = this.collide, useSticky = this.sticky && M.sticky && STICKY_W > 0;
-    if (!useCol && !useSticky) return;
-    const s = this.K.f / Math.max(this.t[2], 1e-3) / faceScale;    // metres -> face units
+    const useLm = obs && MOUTH_W > 0 && M.lm && M.lm.length;
+    if (!useCol && !useSticky && !useLm) return;
+    const {f, cx, cy} = this.K, R = this.R, t = this.t, NM = M.NM;
+    const s = f / Math.max(t[2], 1e-3) / faceScale;    // metres -> face units
+    const J = new Float64Array(NM), ju = new Float64Array(NM), jv = new Float64Array(NM);
     for (let it = 0; it < 3; it++) {
       const X = this.mouthPoints();
       const cols = useCol ? this.collisions(X, (n) => n !== 'tongue') : [];
       const sticks = useSticky ? this.stickyPairs(X) : [];
       if (it === 0) { this.mouthHits = cols.length; this.stickyHits = sticks.length; }
-      if (!cols.length && !sticks.length) return;
-      const NM = M.NM, A = new Float64Array(NM * NM), g = new Float64Array(NM), wc = (COLLIDE_W * s) ** 2, ws = (STICKY_W * s) ** 2;
+      if (!cols.length && !sticks.length && !useLm) return;
+      const A = new Float64Array(NM * NM), g = new Float64Array(NM), wc = (COLLIDE_W * s) ** 2, ws = (STICKY_W * s) ** 2;
       for (let i = 0; i < NM * NM; i++) A[i] = s * s * M.AL[i];
       for (let a = 0; a < NM; a++) A[a * NM + a] += EXPR_REG + DAMP;
-      const J = new Float64Array(NM);
+      if (useLm) {   // mouth landmarks again, MOUTH_W times more (weak perspective, as solveShape)
+        const P = this.points(), n3 = H.L * 3, B = H.B, AM = M.AM;
+        const r0 = R[6], r1 = R[7], r2 = R[8], w2 = MOUTH_W * s * s;
+        const c = [w2 * (1 - r0 * r0), w2 * (1 - r1 * r1), w2 * (1 - r2 * r2), -w2 * r0 * r1, -w2 * r0 * r2, -w2 * r1 * r2];
+        for (let i = 0; i < NM * NM; i++) A[i] += c[0] * AM[0][i] + c[1] * AM[1][i] + c[2] * AM[2][i] + c[3] * AM[3][i] + c[4] * AM[4][i] + c[5] * AM[5][i];
+        for (const l of M.lm) {
+          const p0 = P[3 * l], p1 = P[3 * l + 1], p2 = P[3 * l + 2];
+          const xc = R[0] * p0 + R[1] * p1 + R[2] * p2 + t[0], yc = R[3] * p0 + R[4] * p1 + R[5] * p2 + t[1];
+          const z = Math.max(R[6] * p0 + R[7] * p1 + R[8] * p2 + t[2], 1e-6);
+          const ru = (obs[2 * l] - (f * xc / z + cx)) / faceScale, rv = (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
+          const w0 = R[0] * ru + R[3] * rv, w1 = R[1] * ru + R[4] * rv, wz = R[2] * ru + R[5] * rv, k = MOUTH_W * s;
+          for (let a = 0; a < NM; a++) { const o = (LIP0 + a) * n3 + 3 * l; g[a] += k * (B[o] * w0 + B[o + 1] * w1 + B[o + 2] * wz); }
+        }
+      }
       for (const c of cols.concat(sticks)) {
         const wt = c.w === undefined ? wc : ws * c.w;
         for (let a = 0; a < NM; a++) J[a] = this.collisionGrad(c, LIP0 + a);
@@ -644,7 +686,8 @@ const fit = {
       for (let a = 0; a < NM; a++) for (let b = 0; b < a; b++) A[a * NM + b] = A[b * NM + a];
       const d = solveDense(A, g, NM);
       if (!d) return;
-      for (let a = 0; a < NM; a++) this.beta[LIP0 + a] += Math.max(-1, Math.min(1, d[a]));
+      for (let a = 0; a < NM; a++) this.beta[LIP0 + a] = Math.max(-4, Math.min(4, this.beta[LIP0 + a] + Math.max(-1, Math.min(1, d[a]))));
+      if (!cols.length && !sticks.length && it >= 1) return;   // landmarks only: two passes are enough
     }
   },
   // all fitted expression coefficients: the first NE, then the tongue
@@ -723,7 +766,7 @@ const fit = {
       const calibrating = this.calib < CALIB_FRAMES;
       this.solveShape(obs, faceScale, calibrating);
       if (sig) this.solveTongue(obs, sig, faceScale);
-      this.solveMouth(faceScale);
+      this.solveMouth(faceScale, obs);
       if (calibrating) {
         this.calib++;
         if (this.calib % 2 === 0 || this.calib === CALIB_FRAMES) manip.updateIdentity();
@@ -1653,7 +1696,7 @@ let pendingSend = null;
 const stage = $('stage');
 const state = {running: false, src: null, w: 0, h: 0, lastT: 0, fps: 0, stream: null};
 const stats = {frames: 0, tracked: 0, rms: [], poses: [], shown: [], exprShown: [], lmMs: [], fitMs: []};
-window.__gnm = {stats, fit, tracker, get sender() { return sender; }};
+window.__gnm = {stats, fit, tracker, get H() { return H; }, get sender() { return sender; }};
 const smoothExpr = new OneEuro(2.0, 0.25), smoothRot = new RotSmoother(1.2, 0.6), smoothPos = new OneEuro(1.2, 4.0);
 let lastPred = null;
 

@@ -1,5 +1,5 @@
 {
-  "version": "1.14.0",
+  "version": "1.15.0",
   "date": "2026-12-28",
-  "notes": "Sticky lips from GNM's own fitter: lips that almost touch are pulled shut (switch in the panel)"
+  "notes": "Sticky lips only when the landmarks say the lips are shut (no more closed model mouth while showing teeth); lips and teeth landmarks count 3x more for the lips and jaw"
 }
