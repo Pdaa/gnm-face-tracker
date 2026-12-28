@@ -1,5 +1,5 @@
 {
-  "version": "1.13.0",
+  "version": "1.14.0",
   "date": "2026-12-28",
-  "notes": "version badge, update notice and changelog; switch for the mouth collision test (Teeth & tongue behind lips) with a live count"
+  "notes": "Sticky lips from GNM's own fitter: lips that almost touch are pulled shut (switch in the panel)"
 }

@@ -15,7 +15,10 @@ const EXPAND = 0.2;               // ROI expansion factor (from model metadata)
 const CALIB_FRAMES = 60;
 const EXPR_REG = 3e-5, ID_REG = 3e-5;
 const TONGUE_REG = Number(params.get('treg')) || 3e-4;
-const COLLIDE_W = Number(params.get('cw')) || 10;     // weight of mouth collisions vs a landmark   // the tongue is often hidden: keep it calmer than the face
+const COLLIDE_W = Number(params.get('cw')) || 10;
+// Sticky lips (GNM's fitter, losses/sticky_lips.py): lips that are almost
+// touching are pulled shut, instead of hovering a hair apart.
+const STICKY_GAP = (Number(params.get('sg')) || 1.5) / 1000, STICKY_W = params.has('sw') ? Number(params.get('sw')) : 3;     // weight of mouth collisions vs a landmark   // the tongue is often hidden: keep it calmer than the face
 const DAMP = Number(params.get('damp')) || 3e-4;   // ties expressions to the previous frame
 const HOLD_MS = 400;              // keep showing the last pose this long when a frame drops
 
@@ -33,7 +36,7 @@ const files = {
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
   col: ['models/head_col.bin', 18e3],
-  tongue: ['models/head_mouth3.json', 0.3e3],
+  tongue: ['models/head_mouth4.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -340,6 +343,11 @@ function setupMouthCollisions(meta, {V, NE, NI, NTG, T, exprQ, idQ, seR, siR, B,
   const add = (v) => { if (!sIdx.has(v)) { sIdx.set(v, S.length); S.push(v); } return sIdx.get(v); };
   const query = meta.mouth_query.map(add);
   const hulls = Object.entries(meta.hulls).map(([name, h]) => ({name, verts: h.verts.map(add), tris: h.tris.map((t) => t.map(add))}));
+  // sticky lips: 5 x 19 grids on the inside of each lip, with template normals (for the sign)
+  const sticky = meta.sticky_upper ? {
+    up: meta.sticky_upper.map((r) => r.map(add)), lo: meta.sticky_lower.map((r) => r.map(add)),
+    nrm: new Map(Object.entries(meta.sticky_normals).map(([v, n]) => [sIdx.get(Number(v)), n])),
+  } : null;
   const nS = S.length, NX = NE + NTG, NP = NX + NI;
   const Ts = new Float64Array(nS * 3), Bs = new Float32Array(NP * nS * 3);
   S.forEach((v, i) => { for (let c = 0; c < 3; c++) Ts[i * 3 + c] = T[v * 3 + c]; });
@@ -355,7 +363,7 @@ function setupMouthCollisions(meta, {V, NE, NI, NTG, T, exprQ, idQ, seR, siR, B,
     for (let i = 0; i < n3; i++) sum += B[oa + i] * B[ob + i];
     AL[a * NM + b] = AL[b * NM + a] = sum;
   }
-  return {S, nS, NX, NP, Ts, Bs, query, hulls, NM, AL, X: new Float64Array(nS * 3)};
+  return {S, nS, NX, NP, Ts, Bs, query, hulls, sticky, NM, AL, X: new Float64Array(nS * 3)};
 }
 
 function setupHead(buf) {
@@ -405,6 +413,7 @@ function setupHead(buf) {
 const fit = {
   R: null, t: null, beta: null, alpha: null, tongue: null, calib: 0, K: null,
   collide: params.get('collide') !== '0',   // mouth collision test (teeth & tongue behind the lips)
+  sticky: params.get('sticky') !== '0',     // sticky lips (nearly closed lips close)
   reset() { this.R = null; this.t = null; if (this.tongue) this.tongue.fill(0); },
   init() {
     this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI); this.tongue = new Float64Array(H.NTG);
@@ -572,24 +581,65 @@ const fit = {
     const M = H.mouth, o = p * M.nS * 3, Bs = M.Bs, n = col.n;
     return n[0] * (Bs[o + 3 * col.q] - Bs[o + 3 * col.u]) + n[1] * (Bs[o + 3 * col.q + 1] - Bs[o + 3 * col.u + 1]) + n[2] * (Bs[o + 3 * col.q + 2] - Bs[o + 3 * col.u + 2]);
   },
-  // Teeth through the lips: nudge the lower-face expression just enough to clear
-  // them, while keeping the landmark fit (its local stiffness, H.mouth.AL).
+  // Sticky lips, as GNM's fitter: for each column of one lip, the row nearest
+  // the other lip, and its distance to the other lip's surface (along that
+  // surface's normal). Gaps between 0 and STICKY_GAP are pulled shut.
+  stickyPairs(X) {
+    const st = H.mouth.sticky, out = [];
+    if (!st) return out;
+    const nrmAt = (G, h, w) => {        // surface normal of a lip grid from its neighbours
+      const R = G.length, W = G[0].length, v = (a, b) => G[Math.max(0, Math.min(R - 1, a))][Math.max(0, Math.min(W - 1, b))];
+      const a0 = v(h - 1, w), a1 = v(h + 1, w), b0 = v(h, w - 1), b1 = v(h, w + 1);
+      const tx = [X[3 * a1] - X[3 * a0], X[3 * a1 + 1] - X[3 * a0 + 1], X[3 * a1 + 2] - X[3 * a0 + 2]];
+      const ty = [X[3 * b1] - X[3 * b0], X[3 * b1 + 1] - X[3 * b0 + 1], X[3 * b1 + 2] - X[3 * b0 + 2]];
+      let n = [tx[1] * ty[2] - tx[2] * ty[1], tx[2] * ty[0] - tx[0] * ty[2], tx[0] * ty[1] - tx[1] * ty[0]];
+      const ref = st.nrm.get(G[h][w]), l = Math.hypot(...n);
+      if (l < 1e-12) return ref;
+      const sg = (n[0] * ref[0] + n[1] * ref[1] + n[2] * ref[2]) < 0 ? -1 / l : 1 / l;
+      return [n[0] * sg, n[1] * sg, n[2] * sg];
+    };
+    for (const [A, Bg] of [[st.up, st.lo], [st.lo, st.up]]) {
+      const W = A[0].length;
+      for (let w = 0; w < W; w++) {
+        let best = Infinity, p = 0, bh = 0, bw = 0;
+        for (let h = 0; h < A.length; h++) {
+          const v = A[h][w], x = X[3 * v], y = X[3 * v + 1], z = X[3 * v + 2];
+          for (let i = 0; i < Bg.length; i++) for (let j = 0; j < Bg[i].length; j++) {
+            const u = Bg[i][j], d = (x - X[3 * u]) ** 2 + (y - X[3 * u + 1]) ** 2 + (z - X[3 * u + 2]) ** 2;
+            if (d < best) { best = d; p = v; bh = i; bw = j; }
+          }
+        }
+        const u = Bg[bh][bw], n = nrmAt(Bg, bh, bw);
+        const d = n[0] * (X[3 * p] - X[3 * u]) + n[1] * (X[3 * p + 1] - X[3 * u + 1]) + n[2] * (X[3 * p + 2] - X[3 * u + 2]);
+        if (d > 0 && d < STICKY_GAP) out.push({q: p, u, n, e: -d, w: 1 - Math.max(0, (d / STICKY_GAP - 0.5) * 2) ** 2});
+      }
+    }
+    return out;
+  },
+  // Teeth through the lips, and lips that should stick together: nudge the
+  // lower-face expression just enough, while keeping the landmark fit (its
+  // local stiffness, H.mouth.AL).
   solveMouth(faceScale) {
     const M = H.mouth;
-    this.mouthHits = 0;
-    if (!M || !M.NM || !this.collide) return;
+    this.mouthHits = 0; this.stickyHits = 0;
+    if (!M || !M.NM) return;
+    const useCol = this.collide, useSticky = this.sticky && M.sticky && STICKY_W > 0;
+    if (!useCol && !useSticky) return;
     const s = this.K.f / Math.max(this.t[2], 1e-3) / faceScale;    // metres -> face units
     for (let it = 0; it < 3; it++) {
-      const cols = this.collisions(this.mouthPoints(), (n) => n !== 'tongue');
-      this.mouthHits = cols.length;
-      if (!cols.length) return;
-      const NM = M.NM, A = new Float64Array(NM * NM), g = new Float64Array(NM), wc = (COLLIDE_W * s) ** 2;
+      const X = this.mouthPoints();
+      const cols = useCol ? this.collisions(X, (n) => n !== 'tongue') : [];
+      const sticks = useSticky ? this.stickyPairs(X) : [];
+      if (it === 0) { this.mouthHits = cols.length; this.stickyHits = sticks.length; }
+      if (!cols.length && !sticks.length) return;
+      const NM = M.NM, A = new Float64Array(NM * NM), g = new Float64Array(NM), wc = (COLLIDE_W * s) ** 2, ws = (STICKY_W * s) ** 2;
       for (let i = 0; i < NM * NM; i++) A[i] = s * s * M.AL[i];
       for (let a = 0; a < NM; a++) A[a * NM + a] += EXPR_REG + DAMP;
       const J = new Float64Array(NM);
-      for (const c of cols) {
+      for (const c of cols.concat(sticks)) {
+        const wt = c.w === undefined ? wc : ws * c.w;
         for (let a = 0; a < NM; a++) J[a] = this.collisionGrad(c, LIP0 + a);
-        for (let a = 0; a < NM; a++) { if (!J[a]) continue; g[a] += wc * J[a] * c.e; for (let b = a; b < NM; b++) A[a * NM + b] += wc * J[a] * J[b]; }
+        for (let a = 0; a < NM; a++) { if (!J[a]) continue; g[a] += wt * J[a] * c.e; for (let b = a; b < NM; b++) A[a * NM + b] += wt * J[a] * J[b]; }
       }
       for (let a = 0; a < NM; a++) for (let b = 0; b < a; b++) A[a * NM + b] = A[b * NM + a];
       const d = solveDense(A, g, NM);
@@ -1150,7 +1200,8 @@ function buildPanel() {
       const ex = document.createElement('div'); ex.className = 'pcard';
       ex.innerHTML = `<div class="prow"><label title="Multiply the tracked expression">Exaggerate</label><input type="range" min="0" max="3" step="0.01" value="1" id="pGain"><output>×1.00</output></div>
         <div class="prow"><label title="Hold the current tracked expression and pose">Freeze face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>
-        <div class="prow"><label title="Keep lips and cheeks outside the teeth and tongue (GNM's mouth collision test). Untick to compare.">Teeth & tongue behind lips</label><input type="checkbox" id="pCollide" checked><span class="pnote" id="pCollideNote">mouth collision test</span></div>`;
+        <div class="prow"><label title="Keep lips and cheeks outside the teeth and tongue (GNM's mouth collision test). Untick to compare.">Teeth & tongue behind lips</label><input type="checkbox" id="pCollide" checked><span class="pnote" id="pCollideNote">mouth collision test</span></div>
+        <div class="prow"><label title="Lips that almost touch are pulled shut, as in GNM's own fitter (sticky lips). Untick to compare.">Sticky lips</label><input type="checkbox" id="pSticky" checked><span class="pnote" id="pStickyNote">closes near-shut lips</span></div>`;
       page.appendChild(ex);
     }
     for (const g of PANEL[t]) {
@@ -1198,6 +1249,8 @@ function buildPanel() {
   $('pGain').ondblclick = (e) => { e.target.value = 1; e.target.oninput(e); };
   $('pCollide').checked = fit.collide;
   $('pCollide').onchange = (e) => { fit.collide = e.target.checked; };
+  $('pSticky').checked = fit.sticky;
+  $('pSticky').onchange = (e) => { fit.sticky = e.target.checked; };
   $('pFreeze').onchange = (e) => {
     manip.frozen = e.target.checked && view.R ? {e: Float64Array.from(view.e), R: view.R.slice(), t: view.t.slice()} : null;
     if (e.target.checked && !manip.frozen) e.target.checked = false;
@@ -1792,6 +1845,8 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   $('iFit').textContent = `${fitMs.toFixed(0)} ms`;
   const cn = $('pCollideNote');
   if (cn) cn.textContent = !fit.collide ? 'off' : (fit.mouthHits || fit.tongueHits) ? `fixing ${(fit.mouthHits || 0) + (fit.tongueHits || 0)} lip points now` : 'nothing to fix now';
+  const sn = $('pStickyNote');
+  if (sn) sn.textContent = !fit.sticky ? 'off' : fit.stickyHits ? `closing ${fit.stickyHits} lip gaps now` : 'lips apart or shut';
 }
 const fmt = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
 
