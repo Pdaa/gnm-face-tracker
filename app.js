@@ -4,6 +4,7 @@
 //   3. Expression (+ head shape during calibration): regularised Gauss-Newton
 //      on the GNM expression / identity coefficients.
 //   4. WebGL2 renders the GNM Head mesh; blendshapes are applied on the GPU.
+import {setupVersion} from './version.js';
 import {loadLiteRt, loadAndCompile, Tensor} from './lib/litert.js';
 
 const params = new URLSearchParams(location.search);
@@ -403,6 +404,7 @@ function setupHead(buf) {
 
 const fit = {
   R: null, t: null, beta: null, alpha: null, tongue: null, calib: 0, K: null,
+  collide: params.get('collide') !== '0',   // mouth collision test (teeth & tongue behind the lips)
   reset() { this.R = null; this.t = null; if (this.tongue) this.tongue.fill(0); },
   init() {
     this.beta = new Float64Array(H.NE); this.alpha = new Float64Array(H.NI); this.tongue = new Float64Array(H.NTG);
@@ -574,7 +576,8 @@ const fit = {
   // them, while keeping the landmark fit (its local stiffness, H.mouth.AL).
   solveMouth(faceScale) {
     const M = H.mouth;
-    if (!M || !M.NM) return;
+    this.mouthHits = 0;
+    if (!M || !M.NM || !this.collide) return;
     const s = this.K.f / Math.max(this.t[2], 1e-3) / faceScale;    // metres -> face units
     for (let it = 0; it < 3; it++) {
       const cols = this.collisions(this.mouthPoints(), (n) => n !== 'tongue');
@@ -640,7 +643,7 @@ const fit = {
           for (let b = a; b < NTG; b++) A[a * NTG + b] += w * (ju[a] * ju[b] + jv[a] * jv[b]);
         }
       }
-      if (H.mouth) {   // lips/cheeks must stay outside the tongue: push the tongue back
+      if (H.mouth && this.collide) {   // lips/cheeks must stay outside the tongue: push the tongue back
         const s = f / Math.max(t[2], 1e-3) / faceScale, wc = (COLLIDE_W * s) ** 2;
         const cols = this.collisions(this.mouthPoints(), (n) => n === 'tongue');
         this.tongueHits = cols.length;
@@ -1146,7 +1149,8 @@ function buildPanel() {
     if (t === 'expression') {
       const ex = document.createElement('div'); ex.className = 'pcard';
       ex.innerHTML = `<div class="prow"><label title="Multiply the tracked expression">Exaggerate</label><input type="range" min="0" max="3" step="0.01" value="1" id="pGain"><output>×1.00</output></div>
-        <div class="prow"><label title="Hold the current tracked expression and pose">Freeze face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>`;
+        <div class="prow"><label title="Hold the current tracked expression and pose">Freeze face</label><input type="checkbox" id="pFreeze"><span class="pnote">hold the current tracked expression & pose</span></div>
+        <div class="prow"><label title="Keep lips and cheeks outside the teeth and tongue (GNM's mouth collision test). Untick to compare.">Teeth & tongue behind lips</label><input type="checkbox" id="pCollide" checked><span class="pnote" id="pCollideNote">mouth collision test</span></div>`;
       page.appendChild(ex);
     }
     for (const g of PANEL[t]) {
@@ -1192,6 +1196,8 @@ function buildPanel() {
   show(current);
   $('pGain').oninput = (e) => { manip.gain = Number(e.target.value); e.target.nextElementSibling.textContent = `×${manip.gain.toFixed(2)}`; redrawIfIdle(); };
   $('pGain').ondblclick = (e) => { e.target.value = 1; e.target.oninput(e); };
+  $('pCollide').checked = fit.collide;
+  $('pCollide').onchange = (e) => { fit.collide = e.target.checked; };
   $('pFreeze').onchange = (e) => {
     manip.frozen = e.target.checked && view.R ? {e: Float64Array.from(view.e), R: view.R.slice(), t: view.t.slice()} : null;
     if (e.target.checked && !manip.frozen) e.target.checked = false;
@@ -1784,6 +1790,8 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
   $('iFps').textContent = `${state.fps.toFixed(1)} fps`;
   $('iLm').textContent = `${lmMs.toFixed(0)} ms`;
   $('iFit').textContent = `${fitMs.toFixed(0)} ms`;
+  const cn = $('pCollideNote');
+  if (cn) cn.textContent = !fit.collide ? 'off' : (fit.mouthHits || fit.tongueHits) ? `fixing ${(fit.mouthHits || 0) + (fit.tongueHits || 0)} lip points now` : 'nothing to fix now';
 }
 const fmt = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
 
@@ -1828,6 +1836,7 @@ function saveImage() {
 
 // --------------------------------------------------------------------------
 async function main() {
+  setupVersion(import.meta.url, 'gnm-face-tracker');
   try {
     if (!window.isSecureContext) throw new Error('This page must be opened over https (or localhost) to use the webcam.');
     const bufs = {};
