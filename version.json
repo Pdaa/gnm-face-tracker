@@ -1,5 +1,5 @@
 {
-  "version": "1.19.0",
+  "version": "1.19.1",
   "date": "2026-12-28",
-  "notes": "Sample videos: choose between three clips, two new ones from Pexels with grimaces, tongue towards the camera and big expressions (credits in How it works and the README)"
+  "notes": "The sample dropdown shows the clip given in the link (?video=\u2026)"
 }

@@ -2034,7 +2034,7 @@ async function main() {
     state.w = 1280; state.h = 720; fit.setCamera(1280, 720);
     renderer.resize(); renderer.clear(); draw(0.03, false, 0, 0);
     const auto = params.get('video');
-    if (auto) startSource(auto);
+    if (auto) { if ([...$('sampleSelect').options].some((o) => o.value === auto)) $('sampleSelect').value = auto; startSource(auto); }
   } catch (e) {
     console.error(e);
     showError(String(e.message || e));

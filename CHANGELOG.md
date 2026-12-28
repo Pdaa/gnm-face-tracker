@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.19.0 — 2026-12-28 · [60a4fc9](https://github.com/Pdaa/gnm-face-tracker/commit/60a4fc94816ac2bd5923a2171fa793ffe6288cbc)
+## v1.19.1 — 2026-12-28 · [ec3fdd9](https://github.com/Pdaa/gnm-face-tracker/commit/ec3fdd9cdd03ea38dfe48a6e23d978fe70bc9893)
+The sample dropdown shows the clip given in the link (?video=…)
+
+## v1.19.0 — 2026-12-28 · [6674fb9](https://github.com/Pdaa/gnm-face-tracker/commit/6674fb99d7fba82ae95e31b062da5742068bb0b4)
 Sample videos: choose between three clips, two new ones from Pexels with grimaces, tongue towards the camera and big expressions (credits in How it works and the README)
 
 ## v1.18.0 — 2026-12-28 · [5d36585](https://github.com/Pdaa/gnm-face-tracker/commit/5d365856e905fff6655b15ff7716865e7c93dbf3)
