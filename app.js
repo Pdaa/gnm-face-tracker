@@ -22,6 +22,7 @@ const EXPR_REG = 3e-5, ID_REG = 3e-5;
 let TONGUE_REG = Number(params.get('treg')) || 3e-5;   // the tongue is often hidden: keep it calmer than the face
 let COLLIDE_W = Number(params.get('cw')) || 10;       // weight of mouth collisions vs a landmark
 // tongue gate: lips apart at least this much, and the tongue tip this far past the lower lip (face units)
+let TG_SIG0 = Number(params.get('ts0')) || 1.0, TG_SIG1 = Number(params.get('ts1')) || 1.6;   // tongue tip uncertainty (x median) that means "out"
 let TG_GAP0 = Number(params.get('tgap')) || 0.005, TG_PAST0 = params.has('tp0') ? Number(params.get('tp0')) : 0.0, TG_PAST1 = Number(params.get('tp1')) || 0.02;
 // Sticky lips (GNM's fitter, losses/sticky_lips.py): lips that are almost
 // touching are pulled shut, instead of hovering a hair apart.
@@ -720,7 +721,11 @@ const fit = {
       const past = ((tip[0] - lo[0]) * dx + (tip[1] - lo[1]) * dy) / dn / faceScale;
       const ss = (a, b, x) => { const v = Math.max(0, Math.min(1, (x - a) / (b - a))); return v * v * (3 - 2 * v); };
       // a tongue out over the lower lip keeps the lips only a little apart: the tip decides
-      open = ss(TG_GAP0, TG_GAP0 * 3, gap) * ss(TG_PAST0, TG_PAST1, past);
+      // Google's landmark model is much less sure of the tongue tip when the tongue is out
+      // (hidden ~0.7 x the median uncertainty, out 1.5-5x), also when it points at the camera
+      const tipSig = H.tgTip.reduce((a, l) => a + sig[l], 0) / H.tgTip.length / sref;
+      open = ss(TG_GAP0, TG_GAP0 * 3, gap) * Math.max(ss(TG_PAST0, TG_PAST1, past), ss(TG_SIG0, TG_SIG1, tipSig));
+      this.tongueSig = tipSig;
       this.mouthOpen = open; this.tonguePast = past; this.lipGap = gap;
     }
     const regScale = 1 + 400 * (1 - open);
@@ -733,7 +738,7 @@ const fit = {
         const xc = R[0] * p0 + R[1] * p1 + R[2] * p2 + t[0], yc = R[3] * p0 + R[4] * p1 + R[5] * p2 + t[1];
         const z = Math.max(R[6] * p0 + R[7] * p1 + R[8] * p2 + t[2], 1e-6);
         const ru = (obs[2 * l] - (f * xc / z + cx)) / faceScale, rv = (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
-        const w = Math.max(0.05, Math.min(2, (sref / Math.max(sig[l], 1e-6)) ** 2));
+        const w0 = Math.max(0.05, Math.min(2, (sref / Math.max(sig[l], 1e-6)) ** 2)), w = w0 + (1 - w0) * open * (w0 < 1);   // an out tongue's points count fully
         const ju = new Float64Array(NTG), jv = new Float64Array(NTG);
         for (let k = 0; k < NTG; k++) {
           const o = (k * n + j) * 3, b0 = Bt[o], b1 = Bt[o + 1], b2 = Bt[o + 2];
@@ -1947,6 +1952,8 @@ function setupOsc() {
   tune('collide_weight', 'Mouth collision strength', 0, 30, () => COLLIDE_W, (v) => { COLLIDE_W = v; });
   tune('tongue_reg', 'Tongue calmness', 0, 0.01, () => TONGUE_REG, (v) => { TONGUE_REG = v; }, 'higher = the tongue moves less');
   tune('tongue_gap', 'Tongue: lips must be this far apart', 0, 0.05, () => TG_GAP0, (v) => { TG_GAP0 = v; }, 'face units (lip gap / face size)');
+  tune('tongue_sig_start', 'Tongue: tip uncertainty where it starts to count as out', 0.5, 3, () => TG_SIG0, (v) => { TG_SIG0 = v; }, 'x the median landmark uncertainty; hidden is ~0.7');
+  tune('tongue_sig_full', 'Tongue: tip uncertainty where it is fully out', 0.5, 5, () => TG_SIG1, (v) => { TG_SIG1 = v; }, 'x the median landmark uncertainty; out is 1.5-5');
   tune('tongue_past_start', 'Tongue: start letting it out when the tip is this far past the lower lip', -0.03, 0.05, () => TG_PAST0, (v) => { TG_PAST0 = v; }, 'face units');
   tune('tongue_past_full', 'Tongue: fully free when the tip is this far past the lower lip', -0.02, 0.08, () => TG_PAST1, (v) => { TG_PAST1 = v; }, 'face units');
   tune('damp', 'Expression damping (ties to the previous frame)', 0, 0.01, () => DAMP, (v) => { DAMP = v; });

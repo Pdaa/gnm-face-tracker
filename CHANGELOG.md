@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.17.0 — 2026-12-28 · [72ae434](https://github.com/Pdaa/gnm-face-tracker/commit/72ae434535b280c98f972e2c1ebf86163ad4937f)
+## v1.18.0 — 2026-12-28 · [902d04a](https://github.com/Pdaa/gnm-face-tracker/commit/902d04a28d4db64ce85cd0bb3bc0e0bb3a39464d)
+Tongue: also detected when it points at the camera, using how unsure Google's landmark model is about the tongue tip (out = much less sure); an out tongue's points count fully; settings over OSC
+
+## v1.17.0 — 2026-12-28 · [de99ffb](https://github.com/Pdaa/gnm-face-tracker/commit/de99ffb855ff26a295ff4418218524926f09a9b5)
 Tongue: Google's three tongue collision shapes (tip, middle, back) instead of one hull, the tongue is let out when its tip passes the lower lip (no wide-open mouth needed), and 10x less tongue stiffness — tongue-out now follows the landmarks; tongue gate settings over OSC
 
 ## v1.16.0 — 2026-12-28 · [9556a4e](https://github.com/Pdaa/gnm-face-tracker/commit/9556a4ee6f80a90308c19d53c3b26db06bb9af87)
