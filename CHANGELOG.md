@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.18.0 — 2026-12-28 · [902d04a](https://github.com/Pdaa/gnm-face-tracker/commit/902d04a28d4db64ce85cd0bb3bc0e0bb3a39464d)
+## v1.19.0 — 2026-12-28 · [60a4fc9](https://github.com/Pdaa/gnm-face-tracker/commit/60a4fc94816ac2bd5923a2171fa793ffe6288cbc)
+Sample videos: choose between three clips, two new ones from Pexels with grimaces, tongue towards the camera and big expressions (credits in How it works and the README)
+
+## v1.18.0 — 2026-12-28 · [5d36585](https://github.com/Pdaa/gnm-face-tracker/commit/5d365856e905fff6655b15ff7716865e7c93dbf3)
 Tongue: also detected when it points at the camera, using how unsure Google's landmark model is about the tongue tip (out = much less sure); an out tongue's points count fully; settings over OSC
 
 ## v1.17.0 — 2026-12-28 · [de99ffb](https://github.com/Pdaa/gnm-face-tracker/commit/de99ffb855ff26a295ff4418218524926f09a9b5)

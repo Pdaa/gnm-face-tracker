@@ -1773,7 +1773,8 @@ async function listCameras() {
 }
 $('camSelect').onchange = (e) => startSource('cam', e.target.value);
 $('btnCam').onclick = () => startSource('cam');
-$('btnSample').onclick = () => startSource('sample.mp4');
+$('btnSample').onclick = () => startSource($('sampleSelect').value);
+$('sampleSelect').onchange = () => { if (state.running && !state.stream) startSource($('sampleSelect').value); };
 
 function showError(msg) {
   $('overlay').classList.remove('hidden');
@@ -1852,7 +1853,7 @@ function draw(dt, ok, lmMs, fitMs, holding = false) {
     R = view.R; t = view.t; trackedE = view.e;   // brief dropout: keep showing the last pose
     hud.push('…');
   } else {
-    hud.push(video.src.endsWith('sample.mp4') || state.stream ? 'looking for a face…' : '');
+    hud.push(video.src.includes('/samples/') || state.stream ? 'looking for a face…' : '');
   }
   if (!$('tExpr').checked) trackedE = null;
   if (manip.frozen) { trackedE = manip.frozen.e; R = manip.frozen.R; t = manip.frozen.t; live = true; hud.push('frozen'); }
@@ -1973,6 +1974,7 @@ function setupOsc() {
   osc.add({address: 'view/reset', label: '3D view: reset camera', group: V, type: 'trigger', run: () => orbit.reset()});
   const S = 'Source';
   osc.button('btnCam', 'source/webcam', 'Start the webcam', S);
+  osc.input('sampleSelect', 'source/sample_choice', 'Which sample video', S);
   osc.button('btnSample', 'source/sample', 'Play the sample video', S);
   const X = 'Export';
   osc.button('btnShot', 'export/image', 'Save an image', X);

@@ -30,7 +30,7 @@ Live webcam face tracking in the browser with Google's
   programs as OSC (FaceOSC-compatible) or JSON over UDP, through the small
   relay in `relay/gnm_relay.py`
 
-Click **Start webcam** and allow camera access, or **Try sample video**.
+Click **Start webcam** and allow camera access, or pick a clip and press **Sample video**.
 For the first couple of seconds, look straight at the camera with a neutral
 face while it learns your head shape (or press **Recalibrate face**).
 
@@ -81,3 +81,14 @@ for each of the 68 blendshapes, `/gnm/blendshapes` (all 68) and `/gnm/names`.
 | `relay/gnm_relay.py` | WebSocket → OSC / UDP relay for **Send to apps** |
 
 GNM and LiteRT.js are © Google, Apache 2.0 — see `NOTICE.md` and `LICENSE`.
+
+## Sample videos
+
+- `samples/sample.mp4`: tongue and smiles.
+- `samples/man_faces.mp4`: grimaces, tongue out towards the camera, a wide laugh. Video by
+  [Alena Darmel on Pexels](https://www.pexels.com/video/elderly-man-doing-different-facial-expressions-7320151/).
+- `samples/woman_faces.mp4`: surprise, frown, pucker and extreme close-ups. Video by
+  [KoolShooters on Pexels](https://www.pexels.com/video/a-woman-making-faces-6977186/).
+
+The Pexels clips are used under the [Pexels license](https://www.pexels.com/license/).
+

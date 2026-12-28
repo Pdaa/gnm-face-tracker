@@ -152,6 +152,11 @@
   <h1>GNM Face Tracker<small>· runs in your browser</small></h1>
   <button id="btnCam" class="primary" disabled>Start webcam</button>
   <button id="btnSample" disabled>Sample video</button>
+  <select id="sampleSelect" title="Which sample video">
+    <option value="samples/sample.mp4">Tongue &amp; smiles</option>
+    <option value="samples/man_faces.mp4" title="Alena Darmel / Pexels">Grimaces &amp; tongue</option>
+    <option value="samples/woman_faces.mp4" title="KoolShooters / Pexels">Big expressions</option>
+  </select>
   <select id="camSelect" title="Camera" hidden></select>
   <span class="sep"></span>
   <label class="tog"><input type="checkbox" id="tLandmarks" checked> Points</label>
@@ -289,12 +294,16 @@
     head pose, and the eye and mouth expressions. For the first couple of
     seconds it also learns the shape of your head, so look straight at the
     camera with a neutral face, or press <i>Recalibrate face</i>.</p>
+    <p>Sample videos: the grimace/tongue clip is by Alena Darmel and the big-expressions clip by KoolShooters, both free on
+    <a href="https://www.pexels.com" target="_blank" rel="noopener">Pexels</a>
+    (<a href="https://www.pexels.com/video/elderly-man-doing-different-facial-expressions-7320151/" target="_blank" rel="noopener">1</a>,
+    <a href="https://www.pexels.com/video/a-woman-making-faces-6977186/" target="_blank" rel="noopener">2</a>).</p>
     <p>First visit downloads about 60&nbsp;MB of models; after that your browser caches them.
     GNM is © Google, Apache 2.0.</p>
   </details>
   <div id="support" style="color:var(--dim)"></div>
 </main>
 <script src="support.js?v=1.10.0" data-app="gnm-face-tracker"></script>
-<script type="module" src="app.js?v=1.18.0"></script>
+<script type="module" src="app.js?v=1.19.0"></script>
 </body>
 </html>

@@ -1,5 +1,5 @@
 {
-  "version": "1.18.0",
+  "version": "1.19.0",
   "date": "2026-12-28",
-  "notes": "Tongue: also detected when it points at the camera, using how unsure Google's landmark model is about the tongue tip (out = much less sure); an out tongue's points count fully; settings over OSC"
+  "notes": "Sample videos: choose between three clips, two new ones from Pexels with grimaces, tongue towards the camera and big expressions (credits in How it works and the README)"
 }
