@@ -31,7 +31,7 @@ const files = {
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
   col: ['models/head_col.bin', 18e3],
-  tongue: ['models/head_tongue.json', 0.3e3],
+  tongue: ['models/head_mouth.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
