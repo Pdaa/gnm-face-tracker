@@ -692,9 +692,13 @@ uniform highp sampler2D uBasis;  // RGBA8_SNORM, texel (k*V + v)
 uniform highp sampler2D uCoef;   // R32F, coef[k] (already * scale * 127)
 uniform int uNumExpr, uV;
 uniform mat3 uR; uniform vec3 uT; uniform mat4 uProj;
-out vec3 vPos; flat out float vCol;
+out vec3 vPos; out vec3 vBase;   // material colour, blended across triangles (no sawtooth at part edges)
+uniform vec3 uColor;
 void main() {
-  vCol = aCol;
+  float vCol = aCol;
+  vBase = vCol > 6.5 ? vec3(0.42, 0.16, 0.18) : vCol > 5.5 ? vec3(0.86, 0.45, 0.47) : vCol > 4.5 ? vec3(0.90, 0.56, 0.58)
+    : vCol > 3.5 ? vec3(0.97, 0.95, 0.88) : vCol > 2.5 ? vec3(0.04, 0.05, 0.07) : vCol > 1.5 ? vec3(0.22, 0.33, 0.48)
+    : vCol > 0.5 ? vec3(0.93, 0.95, 0.98) : uColor;
   vec3 p = aBase;
   int v = gl_VertexID;
   for (int k = 0; k < uNumExpr; k++) {
@@ -711,7 +715,7 @@ void main() {
 }`;
 const FS = `#version 300 es
 precision highp float;
-in vec3 vPos; flat in float vCol;
+in vec3 vPos; in vec3 vBase;
 uniform vec3 uColor; uniform float uAlpha;
 out vec4 o;
 void main() {
@@ -723,9 +727,7 @@ void main() {
   float d = max(dot(n, L), 0.0), d2 = max(dot(n, L2), 0.0);
   float rim = pow(1.0 - max(dot(n, toCam), 0.0), 2.5);
   float spec = pow(max(dot(reflect(-L, n), toCam), 0.0), 24.0);
-  vec3 base = vCol > 6.5 ? vec3(0.42, 0.16, 0.18) : vCol > 5.5 ? vec3(0.86, 0.45, 0.47) : vCol > 4.5 ? vec3(0.90, 0.56, 0.58)
-    : vCol > 3.5 ? vec3(0.97, 0.95, 0.88) : vCol > 2.5 ? vec3(0.04, 0.05, 0.07) : vCol > 1.5 ? vec3(0.22, 0.33, 0.48)
-    : vCol > 0.5 ? vec3(0.93, 0.95, 0.98) : uColor;
+  vec3 base = vBase;
   vec3 c = base * (0.20 + 0.72 * d + 0.22 * d2) + 0.10 * spec + 0.28 * rim * vec3(0.88, 0.95, 1.0);
   o = vec4(c * uAlpha, uAlpha);
 }`;
