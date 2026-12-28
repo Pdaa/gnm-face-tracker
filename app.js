@@ -31,7 +31,7 @@ const files = {
   bsNames: ['models/openxr_names.json', 1.3e3],
   parts: ['models/head_parts.bin', 212e3],
   col: ['models/head_col.bin', 18e3],
-  tongue: ['models/head_mouth.json', 0.3e3],
+  tongue: ['models/head_mouth2.json', 0.3e3],
   fitM: ['models/head_fitM.bin', 6.5e6],
   tflite: ['models/landmarks_edge_xxs.tflite', 33.4e6],
 };
@@ -362,8 +362,8 @@ function setupHead(buf) {
     const off = (TG0 + k) * V * 3, sc = seR[TG0 + k];
     tgL.forEach((l, j) => { const v = idx[l] * 3, o = (k * tgL.length + j) * 3; Bt[o] = exprQ[off + v] * sc; Bt[o + 1] = exprQ[off + v + 1] * sc; Bt[o + 2] = exprQ[off + v + 2] * sc; });
   }
-  const lipU = meta.upper_inner_lip || [], lipL = meta.lower_inner_lip || [];
-  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt, lipU, lipL,
+  const lipU = meta.upper_inner_lip || [], lipL = meta.lower_inner_lip || [], tgTip = meta.tongue_tip || [];
+  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt, lipU, lipL, tgTip,
        skin: new Uint8Array(buf.skin), col: new Uint8Array(buf.col), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
@@ -497,14 +497,20 @@ const fit = {
     if (!NTG || !n) return;
     const {f, cx, cy} = this.K, R = this.R, t = this.t, X = this.points();
     const sorted = Array.from(sig).sort((a, b) => a - b), sref = sorted[sorted.length >> 1] || 1e-3;
-    // The tongue can only come out as far as the mouth is open: measure the gap
-    // between the inner lips; with closed lips the tongue is held at rest.
+    // The tongue only comes out when the landmarks say so clearly: the lips are
+    // apart AND the tongue tip reaches past the lower lip (down the face). Seen
+    // from the front a tongue behind the teeth and one that's out look alike,
+    // so without this the fit tends to push a hidden tongue out.
     let open = 1;
-    if (H.lipU.length && H.lipL.length) {
+    if (H.lipU.length && H.lipL.length && H.tgTip.length) {
       const mean = (ids) => ids.reduce((a, l) => [a[0] + obs[2 * l] / ids.length, a[1] + obs[2 * l + 1] / ids.length], [0, 0]);
-      const u = mean(H.lipU), lo = mean(H.lipL), gap = Math.hypot(lo[0] - u[0], lo[1] - u[1]) / faceScale;
-      const x = Math.max(0, Math.min(1, (gap - 0.015) / 0.05)); open = x * x * (3 - 2 * x);
-      this.mouthOpen = open;
+      const u = mean(H.lipU), lo = mean(H.lipL), tip = mean(H.tgTip);
+      const gap = Math.hypot(lo[0] - u[0], lo[1] - u[1]) / faceScale;
+      const dx = -R[1], dy = -R[4], dn = Math.hypot(dx, dy) || 1;      // the face's "down" in the image
+      const past = ((tip[0] - lo[0]) * dx + (tip[1] - lo[1]) * dy) / dn / faceScale;
+      const ss = (a, b, x) => { const v = Math.max(0, Math.min(1, (x - a) / (b - a))); return v * v * (3 - 2 * v); };
+      open = ss(0.01, 0.04, gap) * ss(0.005, 0.03, past);
+      this.mouthOpen = open; this.tonguePast = past; this.lipGap = gap;
     }
     const regScale = 1 + 400 * (1 - open);
     for (let it = 0; it < 2; it++) {
