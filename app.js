@@ -362,7 +362,8 @@ function setupHead(buf) {
     const off = (TG0 + k) * V * 3, sc = seR[TG0 + k];
     tgL.forEach((l, j) => { const v = idx[l] * 3, o = (k * tgL.length + j) * 3; Bt[o] = exprQ[off + v] * sc; Bt[o + 1] = exprQ[off + v + 1] * sc; Bt[o + 2] = exprQ[off + v + 2] * sc; });
   }
-  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt,
+  const lipU = meta.upper_inner_lip || [], lipL = meta.lower_inner_lip || [];
+  H = {meta, V, NE, NI, NEr, NIr, seR, siR, L, P, idx, T, exprQ, idQ, se, si, B, lmT, cm, TG0, NTG, tgL, Bt, lipU, lipL,
        skin: new Uint8Array(buf.skin), col: new Uint8Array(buf.col), o2p: new Float32Array(buf.o2p), parts: new Uint16Array(buf.parts),
        bsNames: JSON.parse(new TextDecoder().decode(buf.bsNames)).names,
        lmWidth: xr[1] - xr[0], M: new Float32Array(buf.fitM),
@@ -496,6 +497,16 @@ const fit = {
     if (!NTG || !n) return;
     const {f, cx, cy} = this.K, R = this.R, t = this.t, X = this.points();
     const sorted = Array.from(sig).sort((a, b) => a - b), sref = sorted[sorted.length >> 1] || 1e-3;
+    // The tongue can only come out as far as the mouth is open: measure the gap
+    // between the inner lips; with closed lips the tongue is held at rest.
+    let open = 1;
+    if (H.lipU.length && H.lipL.length) {
+      const mean = (ids) => ids.reduce((a, l) => [a[0] + obs[2 * l] / ids.length, a[1] + obs[2 * l + 1] / ids.length], [0, 0]);
+      const u = mean(H.lipU), lo = mean(H.lipL), gap = Math.hypot(lo[0] - u[0], lo[1] - u[1]) / faceScale;
+      const x = Math.max(0, Math.min(1, (gap - 0.015) / 0.05)); open = x * x * (3 - 2 * x);
+      this.mouthOpen = open;
+    }
+    const regScale = 1 + 400 * (1 - open);
     for (let it = 0; it < 2; it++) {
       const A = new Float64Array(NTG * NTG), g = new Float64Array(NTG);
       for (let j = 0; j < n; j++) {
@@ -519,7 +530,7 @@ const fit = {
       }
       for (let a = 0; a < NTG; a++) {
         for (let b = 0; b < a; b++) A[a * NTG + b] = A[b * NTG + a];
-        const reg = TONGUE_REG * (1 + a);   // finer tongue components get a stronger prior
+        const reg = TONGUE_REG * (1 + a) * regScale;   // finer tongue components get a stronger prior
         A[a * NTG + a] += reg + DAMP; g[a] -= reg * this.tongue[a];
       }
       const d = solveDense(A, g, NTG);
