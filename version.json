@@ -1,5 +1,5 @@
 {
-  "version": "1.21.0",
-  "date": "2026-12-28",
-  "notes": "Fitting follows Google's GNM fitter more closely: landmarks on the neck and eyeballs (which follow GNM's neck and eye joints, not the head) are left out, the exact perspective gradient is used, and the head shape is refined from keyframes spread over time (not only the first frames). On Google's own landmarks the head-landmark error drops from 4.0 to 2.6 (Google's offline fitter: 1.5)"
+  "version": "1.22.0",
+  "date": "2026-12-29",
+  "notes": "Closer to Google's GNM fitter: tongue landmarks no longer bend the jaw and lips in the main solve (the tongue is solved on its own), two pose+expression rounds per frame, lighter expression and head-shape regularisation. Error on Google's own landmarks: 2.42 -> 1.88 (Google's offline fitter 1.61); on real video 2.21 -> 1.74"
 }

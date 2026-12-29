@@ -2,7 +2,10 @@
 
 Every version links to its commit: the files exactly as they were, and what changed.
 
-## v1.21.0 — 2026-12-28 · [3e7c9a4](https://github.com/Pdaa/gnm-face-tracker/commit/3e7c9a4fbee4d5eaf0551891af344fabc754fdc5)
+## v1.22.0 — 2026-12-29 · [903dca8](https://github.com/Pdaa/gnm-face-tracker/commit/903dca8b8b40449656d1571a570c7402645914dc)
+Closer to Google's GNM fitter: tongue landmarks no longer bend the jaw and lips in the main solve (the tongue is solved on its own), two pose+expression rounds per frame, lighter expression and head-shape regularisation. Error on Google's own landmarks: 2.42 -> 1.88 (Google's offline fitter 1.61); on real video 2.21 -> 1.74
+
+## v1.21.0 — 2026-12-28 · [2e6cc5d](https://github.com/Pdaa/gnm-face-tracker/commit/2e6cc5d98e4c02a92f2c7fa7bebc50a6e02ee523)
 Fitting follows Google's GNM fitter more closely: landmarks on the neck and eyeballs (which follow GNM's neck and eye joints, not the head) are left out, the exact perspective gradient is used, and the head shape is refined from keyframes spread over time (not only the first frames). On Google's own landmarks the head-landmark error drops from 4.0 to 2.6 (Google's offline fitter: 1.5)
 
 ## v1.20.0 — 2026-12-28 · [516a4eb](https://github.com/Pdaa/gnm-face-tracker/commit/516a4ebff790989bfd93b43b904065c6db14cdc1)

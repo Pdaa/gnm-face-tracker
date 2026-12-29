@@ -20,10 +20,14 @@ const CALIB_FRAMES = 60;
 // Head shape (identity) as in Google's GNM video fitter: one shape fitted to many
 // keyframes spread over time, each with its own expression and pose, instead of
 // following the first frames one by one (which bakes their expressions in).
-const ID_KEYS = Number(params.get('idkeys')) || 24, ID_KEY_EVERY = 3, ID_KEY_EVERY_LATER = 30;
+const ID_KEYS = Number(params.get('idkeys')) || 24, ID_KEY_EVERY = 3, ID_KEY_EVERY_LATER = Number(params.get('idlater')) || 30;
+const ID_CALIB_ITERS = Number(params.get('idci')) || 3;
+const ID_REFINE_EVERY = Number(params.get('idevery')) || 15, ID_REFINE_KEYS = Number(params.get('idrk')) || 4;
 let ID_JOINT = params.get('idjoint') !== '0';
-let EXPR_REG = Number(params.get('ereg')) || 3e-5, ID_REG = Number(params.get('ireg')) || 3e-5, COEF_MAX = Number(params.get('cmax')) || 4;
+let EXPR_REG = Number(params.get('ereg')) || 1e-5, ID_REG = Number(params.get('ireg')) || 3e-6, COEF_MAX = Number(params.get('cmax')) || 4;
 let EXACT_GRAD = params.get('exact') !== '0';   // exact perspective gradient in the shape solve
+let GN_ROUNDS = Number(params.get('gn')) || 2, CG_ITERS = Number(params.get('cgi')) || 60;   // solver work per frame
+let LM_CONF = params.get('conf') === '1';          // weight landmarks by the landmark model's confidence (as Google's fitter)
 // tracking settings: from the URL, and changeable live over OSC (/face/tracking/…)
 let TONGUE_REG = Number(params.get('treg')) || 3e-5;   // the tongue is often hidden: keep it calmer than the face
 let COLLIDE_W = Number(params.get('cw')) || 10;       // weight of mouth collisions vs a landmark
@@ -453,7 +457,10 @@ function setupHead(buf) {
   if (params.get('neck') !== '1') {
     const sk = H.skin, Pf = P, PP = Pf * Pf, Mf = H.M, n3 = L * 3, out = [];
     // (also the eyeball landmarks: they follow the eye joints, i.e. the gaze, which we don't fit)
-    for (let l = 0; l < L; l++) if (sk[4 * idx[l]] > 2 || (params.get('eyelm') !== '1' && (sk[4 * idx[l] + 2] > 2 || sk[4 * idx[l] + 3] > 2))) { H.lmMask[l] = 0; out.push(l); }
+    // (and the tongue landmarks: the tongue is solved on its own; in the main solve they
+    //  would bend the jaw and lips towards a tongue that sticks out)
+    const tg = new Set(params.get('tglm') === '1' ? [] : (meta.tongue_landmarks || []));
+    for (let l = 0; l < L; l++) if (sk[4 * idx[l]] > 2 || tg.has(l) || (params.get('eyelm') !== '1' && (sk[4 * idx[l] + 2] > 2 || sk[4 * idx[l] + 3] > 2))) { H.lmMask[l] = 0; out.push(l); }
     const pairs = [[0, 0], [1, 1], [2, 2], [0, 1], [0, 2], [1, 2]];
     const col = new Float64Array(Pf * 3);
     for (const l of out) {            // remove their share from the precomputed normal matrix
@@ -603,7 +610,7 @@ const fit = {
       const yc = R[3] * X0 + R[4] * X1 + R[5] * X2 + t[1];
       const z = Math.max(R[6] * X0 + R[7] * X1 + R[8] * X2 + t[2], 1e-6);
       zs += z;
-      const mk = H.lmMask[l];
+      const mk = H.lmMask[l] * (LM_CONF && this.lmW ? this.lmW[l] : 1);
       const ru = mk * (obs[2 * l] - (f * xc / z + cx)) / faceScale;
       const rv = mk * (obs[2 * l + 1] - (f * yc / z + cy)) / faceScale;
       if (EXACT_GRAD) {   // exact perspective gradient (each point at its own depth), as Google's fitter
@@ -641,7 +648,7 @@ const fit = {
       A[p * P + p] += reg + DAMP;
       g[p] -= reg * cur;
     }
-    const d = cg(A, g, P, 60);
+    const d = cg(A, g, P, CG_ITERS);
     for (let p = 0; p < P; p++) {
       const dv = Math.max(-1.5, Math.min(1.5, d[p]));
       if (p < NE) this.beta[p] = Math.max(-COEF_MAX, Math.min(COEF_MAX, this.beta[p] + dv));
@@ -864,7 +871,16 @@ const fit = {
     if (!this.solvePose(obs, this.points(), iters, faceScale)) { this.reset(); return false; }
     if (doExpr) {
       const calibrating = this.calib < CALIB_FRAMES;
+      if (sig && LM_CONF) {   // inverse-variance weights, normalised to the median landmark
+        const srt = Array.from(sig).sort((a, b) => a - b), sm = srt[srt.length >> 1];
+        this.lmW = this.lmW || new Float64Array(sig.length);
+        for (let l = 0; l < sig.length; l++) this.lmW[l] = Math.max(0.1, Math.min(2, (sm / Math.max(sig[l], 1e-9)) ** 2));
+      }
       this.solveShape(obs, faceScale, calibrating);   // quick per-frame shape while learning; keyframes correct it
+      for (let r = 1; r < GN_ROUNDS; r++) {             // more pose + expression rounds: follows fast changes
+        if (!this.solvePose(obs, this.points(), 1, faceScale)) break;
+        this.solveShape(obs, faceScale, false);
+      }
       if (sig) this.solveTongue(obs, sig, faceScale);
       this.solveMouth(faceScale, obs);
       if (ID_JOINT) {
@@ -873,9 +889,9 @@ const fit = {
         if (calibrating) {
           this.calib++;
           if (this.calib % 2 === 0) manip.updateIdentity();
-          if (this.calib === CALIB_FRAMES) { this.refineIdentity(3); manip.updateIdentity(); this.solveShape(obs, faceScale, false); }
-        } else if (this.nFrames % 15 === 0) {   // keep refining in small steps: 4 keyframes refitted, then the shape
-          this.refineIdentity(1, 4); manip.updateIdentity();
+          if (this.calib === CALIB_FRAMES) { this.refineIdentity(ID_CALIB_ITERS); manip.updateIdentity(); this.solveShape(obs, faceScale, false); }
+        } else if (this.nFrames % ID_REFINE_EVERY === 0) {   // keep refining in small steps: a few keyframes refitted, then the shape
+          this.refineIdentity(1, ID_REFINE_KEYS); manip.updateIdentity();
         }
       } else if (calibrating) {
         this.calib++;
